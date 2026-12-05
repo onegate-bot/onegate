@@ -348,7 +348,9 @@ export type Decision =
   /** Every usable connection for the request is inactive (see Connection.inactiveAt). */
   | "connection_inactive"
   /** Not a request outcome: a connection was just taken out of rotation. */
-  | "connection_deactivated";
+  | "connection_deactivated"
+  /** An agent called an OneGate MCP tool (path `/mcp/tools/<name>`; arguments are never stored). */
+  | "mcp_tool";
 
 export interface AuditEntry {
   id: number;
