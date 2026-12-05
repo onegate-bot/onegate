@@ -189,3 +189,61 @@ export function buildDiscovery(
   integrations.sort((a, b) => a.id.localeCompare(b.id));
   return { agent: { id: agent.id, name: agent.name }, integrations };
 }
+
+/**
+ * Picks one integration from an ordered candidate list: the first with a
+ * connected credential, else the first candidate. The list is already sorted
+ * most-specific-first by the registry, so a path-scoped claim outranks a bare
+ * host claim, and a connected credential then breaks ties among equals. Shared
+ * by the proxy and the read-only MCP access check so both resolve a host the
+ * same way.
+ */
+export function pickIntegrationCandidate<T extends { id: string }>(
+  store: Pick<Store, "getCredential">,
+  candidates: T[],
+): T | null {
+  if (candidates.length <= 1) return candidates[0] ?? null;
+  return candidates.find((i) => store.getCredential(i.id)) ?? candidates[0];
+}
+
+/** Agent-facing, token-free view of one held call. */
+export interface ApprovalStatusView {
+  id: string;
+  status: "pending" | "approved" | "rejected" | "expired";
+  used: boolean;
+  integrationId: string;
+  method: string;
+  host: string | null;
+  path: string;
+  expiresAt: string;
+  decidedAt: string | null;
+}
+
+/**
+ * Status of one of the CALLING agent's own held calls, or null when the id is
+ * unknown or belongs to another agent (the two read the same, so an agent can
+ * not probe for other agents' approvals). Never carries the decision token.
+ * Served at GET https://onegate.internal/approvals/<id> and by the MCP
+ * check_approval_status tool.
+ */
+export function approvalStatusFor(
+  store: Pick<Store, "getApproval">,
+  agentId: string,
+  id: string,
+  nowMs: number = Date.now(),
+): ApprovalStatusView | null {
+  const approval = store.getApproval(id);
+  if (!approval || approval.agentId !== agentId) return null;
+  const expired = approval.status === "pending" && Date.parse(approval.expiresAt) <= nowMs;
+  return {
+    id: approval.id,
+    status: expired ? "expired" : approval.status,
+    used: approval.usedAt !== null,
+    integrationId: approval.integrationId,
+    method: approval.method,
+    host: approval.host,
+    path: approval.path,
+    expiresAt: approval.expiresAt,
+    decidedAt: approval.decidedAt,
+  };
+}

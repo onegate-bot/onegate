@@ -25,6 +25,9 @@ const ONEGATE_BLOCKS: ReadonlySet<Decision> = new Set<Decision>([
   "invalid_path",
 ]);
 
+/** Decisions OneGate answered itself without any upstream (not blocks). */
+const ONEGATE_LOCAL: ReadonlySet<Decision> = new Set<Decision>(["mcp_tool"]);
+
 /** True when OneGate (not the upstream service) ended the request. */
 export function isOnegateBlock(decision: Decision): boolean {
   return ONEGATE_BLOCKS.has(decision);
@@ -38,7 +41,7 @@ export type AuditSource = "onegate" | "upstream";
  * request through and the recorded status came back from the API itself.
  */
 export function auditSource(decision: Decision): AuditSource {
-  return isOnegateBlock(decision) ? "onegate" : "upstream";
+  return isOnegateBlock(decision) || ONEGATE_LOCAL.has(decision) ? "onegate" : "upstream";
 }
 
 /**
@@ -75,6 +78,10 @@ export function auditReason(
       return typeof status === "number" && status >= 400
         ? `Allowed by OneGate. The upstream service returned ${status}, so this status came from the API, not OneGate.`
         : null;
+    case "mcp_tool":
+      return typeof status === "number" && status >= 400
+        ? "MCP tool call answered by OneGate with an error (bad arguments, a limit, or an unknown tool). Arguments are not recorded."
+        : "MCP tool call answered by OneGate. Arguments are not recorded.";
     case "passthrough":
       return typeof status === "number" && status >= 400
         ? `Passed through by OneGate without interception. The upstream service returned ${status}.`

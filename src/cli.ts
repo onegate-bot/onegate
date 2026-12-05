@@ -35,6 +35,7 @@ import { connectionsCommand, agentsLlmCommand, agentsAppsCommand, agentsNotifyCo
 import { agentsCommand } from "./cli/commands/agents.js";
 import { rulesCommand } from "./cli/commands/rules.js";
 import { approvalsCommand } from "./cli/commands/approvals.js";
+import { MCP_DIRECT_ENV, mcpDirectFromEnv } from "./mcp.js";
 import { OWNER_PIN_SETTING, agentRelaysOwnerLinksFromEnv, agentRelaysOwnerLinksWarning } from "./util/owner-links.js";
 import { credentialsCommand, integrationsCommand } from "./cli/commands/integrations.js";
 import { auditCommand, usageCommand } from "./cli/commands/observe.js";
@@ -104,12 +105,15 @@ async function cmdStart(): Promise<void> {
   const store = new Store(dbPath());
   const communityDir = process.env.ONEGATE_COMMUNITY_DIR ?? join(dir, "integrations");
   const registry = await buildRegistry(communityDir);
+  const mcpDirect = mcpDirectFromEnv();
 
   const proxy = new GatewayProxy({
     ca,
     store,
     registry,
     publicBaseUrl: publicBase.url,
+    version: version(),
+    mcpDirect,
     log: (l) => console.error(`[proxy] ${l}`),
   });
   await proxy.listen(proxyPort, bindHost);
@@ -139,6 +143,7 @@ async function cmdStart(): Promise<void> {
   console.log(`  proxy:  http://${bindHost}:${proxyPort}  (agents: HTTPS_PROXY=http://agent:<token>@host:${proxyPort})`);
   console.log(`  admin:  http://${bindHost}:${adminPort}  (UI + API; root CA at /ca.pem)`);
   console.log(`  links:  ${publicBase.url}  (approve/connect/renew links sent to owners)`);
+  if (mcpDirect) console.log(`  mcp:    http://${bindHost}:${proxyPort}/mcp  (${MCP_DIRECT_ENV}: plain-HTTP Bearer token, trusted network only)`);
   if (clusterListen) console.log(`  cluster: http://${cluster.listening()}  (${cluster.state.isEnabled() ? `node ${cluster.state.peekNodeId()}` : "not in a cluster"})`);
   console.log(`  data:   ${dir}`);
   if (publicBase.fallback) {
