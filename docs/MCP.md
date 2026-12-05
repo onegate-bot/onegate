@@ -94,18 +94,28 @@ The agent points its MCP client at GitHub's URL as usual, with its traffic going
 }
 ```
 
-### Per-tool rules
+### Per-tool rules (opt-in)
 
-There is no new rule type. Each JSON-RPC message is evaluated with the ordinary policy engine as a virtual request on the MCP host, method `POST`, under integration `github`:
+**MCP tools are opt-in.** No tool is callable, and `tools/list` shows none, until a rule explicitly grants it. A broad GitHub rule (`/**`) or an `allow-all` agent grants REST access as before, but **no MCP tools**.
+
+There is no new rule type. Each JSON-RPC message is evaluated as a virtual request on the MCP host, method `POST`, under integration `github`:
 
 | JSON-RPC message | Virtual request | Treatment |
 |---|---|---|
-| `tools/call` with `name: N` | `POST /tools/N` | Evaluated. Allowed: forwarded. Denied: answered by OneGate, never sent. |
+| `tools/call` with `name: N` | `POST /tools/N` | Evaluated (opt-in). Allowed: forwarded. Denied: answered by OneGate, never sent. |
 | `tools/list` | (none) | Forwarded; tools whose `/tools/<name>` the agent may not call are removed from the result. |
 | `initialize`, `ping`, `logging/setLevel`, every `notifications/*`, client responses to server requests | (none) | Protocol plumbing: forwarded without a decision. |
-| any other method `M` (`resources/read`, `resources/list`, `prompts/get`, `completion/complete`, ...) | `POST /M` | Evaluated like a tool call. Denied: JSON-RPC error `-32003`. |
+| any other method `M` (`resources/read`, `resources/list`, `prompts/get`, `completion/complete`, ...) | `POST /M` | Evaluated (opt-in). Denied: JSON-RPC error `-32003`. |
 
-Rules use host-qualified globs (or plain path globs on integration `github`). Deny beats allow, `require_approval` holds, leases lapse, exactly as for HTTP:
+How virtual paths are decided (REST policy is unchanged):
+
+- **Only explicit rules grant.** An allow (or `require_approval`) rule counts for a tool only if its path glob, after any host qualifier, starts with `/tools/`: `/tools/get_*`, `/tools/**`, `api.githubcopilot.com/tools/**`. For another method the prefix is its namespace (`/resources/`, `/prompts/`, `/completion/`). Generic globs (`/**`, `/*`, `**`, a bare host such as `api.githubcopilot.com`) never grant.
+- **The default is deny**, whatever the agent's default policy, so a tool with no explicit rule is refused and hidden.
+- **Every deny rule still applies**, generic or explicit (fail closed). A `/**` deny refuses every tool; `.../tools/merge_pull_request` refuses one.
+- **A generic `require_approval`** (`/**`) gates tools that an explicit rule grants, but it cannot grant on its own. Leases and connection scoping work as usual.
+- **Repo-level restrictions are not applied to tool arguments yet.** A REST deny such as `/repos/acme/secret/**` does not match `/tools/get_file_contents`, even when the tool's arguments name that repository. Restrict an agent's MCP tools with tool rules (or keep it off MCP entirely) when REST repo restrictions matter. Matching tool arguments against repo rules is future work.
+
+Example rules:
 
 ```sh
 # Read-only GitHub tools
@@ -126,13 +136,15 @@ onegate rules add --scope agent --subject <agentId> --integration github --effec
 # Repository content through MCP resources
 onegate rules add --scope agent --subject <agentId> --integration github --effect allow --methods POST \
   --path 'api.githubcopilot.com/resources/**'
+# Every GitHub MCP tool (explicit opt-in to all of them)
+onegate rules add --scope agent --subject <agentId> --integration github --effect allow --methods POST \
+  --path 'api.githubcopilot.com/tools/**'
 ```
 
-Things to know when writing them:
+Also note:
 
-- **Existing broad GitHub rules cover MCP too.** An allow on integration `github`, path `/**` and methods `*` (or an `allow-all` agent) allows every GitHub MCP tool. A REST deny such as `/repos/*/*/pulls/*/merge` does **not** block the `merge_pull_request` tool: write the tool rule as well.
-- **Tool names are literal path segments.** Only names of 1 to 128 characters from `A-Z a-z 0-9 _ - .` (not starting with `.` or `-`) are evaluated and forwarded; a call with any other name is refused with `-32602`, and such tools are hidden from `tools/list`. Allow globs are case-sensitive and deny globs case-insensitive, as for paths.
-- `check_access` on OneGate's own MCP server answers per-tool questions: `{ "host": "api.githubcopilot.com", "method": "POST", "path": "/tools/merge_pull_request" }`.
+- **Tool names are literal path segments.** Only names of 1 to 128 characters from `A-Z a-z 0-9 _ - .` (not starting with `.` or `-`) are evaluated and forwarded. A call with any other name is refused with `-32602`, and such tools are hidden from `tools/list`. Allow globs are case-sensitive and deny globs case-insensitive, as for paths.
+- `check_access` on OneGate's own MCP server answers per-tool questions with the same opt-in semantics: `{ "host": "api.githubcopilot.com", "method": "POST", "path": "/tools/merge_pull_request" }`.
 
 ### What the agent sees when a call is refused
 
@@ -152,7 +164,7 @@ where the payload is, for example:
 }
 ```
 
-- `onegate_policy_denied`: an explicit deny (`rule_id`), or no rule allows it. In the default-deny case the owner is notified (deduped) and the agent gets the `connect_url` the HTTP path offers.
+- `onegate_policy_denied`: an explicit deny (`rule_id`), or no explicit tools rule allows it. In the default-deny case the owner is notified (deduped) and the agent gets the `connect_url` the HTTP path offers.
 - `onegate_approval_pending`: a `require_approval` rule held it. The approval is bound to the agent, host, the virtual path and the SHA-256 of the canonical arguments, so the owner approves this tool **with these arguments**. After approval, calling the same tool with the same arguments (any JSON-RPC id, any key order) goes through once. `approval_status_url` is returned; the decision link only in legacy relay mode.
 - `onegate_lease_expired`: the agent's time-boxed GitHub access lapsed.
 

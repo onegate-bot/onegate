@@ -281,9 +281,12 @@ describe("MCP gateway: tools/call policy", () => {
     expect(audits()[0]).toMatchObject({ decision: "deny" });
   });
 
-  it("lets an allow-all agent call any tool", async () => {
+  it("does not let an allow-all agent call a tool without an explicit tools rule", async () => {
     const reply = await post(rpc("tools/call", { name: "delete_repository" }), { token: openToken });
-    expect(reply.json.result.content[0].text).toBe("called delete_repository");
+    const payload = JSON.parse(reply.json.result.content[0].text);
+    expect(payload.error).toBe("onegate_policy_denied");
+    expect(payload.message).toContain("opt-in");
+    expect(h.seen).toHaveLength(0);
   });
 
   it("evaluates other methods as /<method>: allowed resources/read, denied prompts/get as JSON-RPC error", async () => {
@@ -328,7 +331,7 @@ describe("MCP gateway: tools/call policy", () => {
       subjectId: leased.id,
       integrationId: "github",
       methods: ["*"],
-      pathGlob: "/**",
+      pathGlob: "/tools/**",
       effect: "allow",
       expiresAt: new Date(Date.now() - 60_000).toISOString(),
     });
@@ -573,6 +576,7 @@ describe("MCP gateway: connections, relay mode and failure paths", () => {
     const { agent: connAgent, token: connToken } = h.store.createAgent("conn-bot", { defaultPolicy: "allow-all" });
     const conn = h.store.createConnection({ kind: "app", vendor: "github", name: "work", data: { pat: "ghp_conn_secret" } });
     h.store.grantConnection(conn.id, "agent", connAgent.id);
+    h.store.createRule({ scope: "agent", subjectId: connAgent.id, integrationId: "github", methods: ["POST"], pathGlob: "/tools/**", effect: "allow" });
     try {
       const reply = await post(rpc("tools/call", { name: "get_me" }), { token: connToken, headers: { "x-onegate-connection": "work" } });
       expect(reply.json.result.content[0].text).toBe("called get_me");
@@ -615,7 +619,7 @@ describe("MCP gateway: connections, relay mode and failure paths", () => {
       subjectId: leased.id,
       integrationId: "github",
       methods: ["*"],
-      pathGlob: "/**",
+      pathGlob: "/tools/**",
       effect: "allow",
       expiresAt: new Date(Date.now() - 60_000).toISOString(),
     });
@@ -673,6 +677,102 @@ describe("MCP gateway: connections, relay mode and failure paths", () => {
       res.write("data: {}\n\n", () => res.socket?.destroy());
     };
     await expect(post(rpc("tools/list"))).rejects.toThrow();
+  });
+});
+
+describe("MCP gateway: tools are opt-in via explicit rules", () => {
+  function agentWith(name: string, defaultPolicy: "allow-all" | "deny-unmatched", rules: [string, "allow" | "deny", Record<string, unknown>?][]) {
+    const created = h.store.createAgent(name, { defaultPolicy });
+    for (const [pathGlob, effect, extra] of rules) {
+      h.store.createRule({ scope: "agent", subjectId: created.agent.id, integrationId: "github", methods: ["*"], pathGlob, effect, ...(extra ?? {}) });
+    }
+    return created.token;
+  }
+  const forwardedMethods = () => h.seen.map((r) => (JSON.parse(r.body) as { method: string }).method);
+  const names = (reply: { json: { result: { tools: { name: string }[] } } }) => reply.json.result.tools.map((t) => t.name);
+
+  it("a broad /** allow (REST access) grants no tool and hides them all", async () => {
+    for (const glob of ["/**", "/*", "**", `${MCP_HOST}`, `${MCP_HOST}/**`]) {
+      const t = agentWith(`broad-${glob}`, "deny-unmatched", [[glob, "allow"]]);
+      expect(names(await post(rpc("tools/list"), { token: t }))).toEqual([]);
+      const call = await post(rpc("tools/call", { name: "get_me" }), { token: t });
+      expect(JSON.parse(call.json.result.content[0].text).error).toBe("onegate_policy_denied");
+      // Other evaluated methods need explicit rules too.
+      expect((await post(rpc("resources/read", { uri: "repo://x" }), { token: t })).json.error.code).toBe(-32003);
+    }
+    expect(forwardedMethods()).not.toContain("tools/call");
+    expect(forwardedMethods()).not.toContain("resources/read");
+  });
+
+  it("an allow-all agent sees no tools without an explicit tools rule", async () => {
+    expect(names(await post(rpc("tools/list"), { token: openToken }))).toEqual([]);
+  });
+
+  it("an explicit /tools/get_* allow grants exactly those tools (next to a broad /** allow)", async () => {
+    const t = agentWith("explicit-get", "deny-unmatched", [["/**", "allow"], ["/tools/get_*", "allow"]]);
+    expect(names(await post(rpc("tools/list"), { token: t }))).toEqual(["get_me"]);
+    expect(names(await post(rpc("tools/list", { cursor: "p2" }), { token: t }))).toEqual(["get_file_contents"]);
+    expect((await post(rpc("tools/call", { name: "get_me" }), { token: t })).json.result.content[0].text).toBe("called get_me");
+    expect(JSON.parse((await post(rpc("tools/call", { name: "list_issues" }), { token: t })).json.result.content[0].text).error).toBe(
+      "onegate_policy_denied",
+    );
+  });
+
+  it("a host-qualified tools rule works for an allow-all agent", async () => {
+    const t = agentWith("hq-tools", "allow-all", [[`${MCP_HOST}/tools/**`, "allow"]]);
+    expect(names(await post(rpc("tools/list"), { token: t }))).toEqual(["get_me", "merge_pull_request", "list_issues"]);
+    // A tools rule for another host does not apply.
+    const other = agentWith("hq-other", "allow-all", [["api.example.com/tools/**", "allow"]]);
+    expect(names(await post(rpc("tools/list"), { token: other }))).toEqual([]);
+  });
+
+  it("a generic deny still denies tools (fail closed)", async () => {
+    const t = agentWith("generic-deny", "allow-all", [["/tools/**", "allow"], ["/**", "deny"]]);
+    expect(names(await post(rpc("tools/list"), { token: t }))).toEqual([]);
+    const call = await post(rpc("tools/call", { name: "get_me" }), { token: t });
+    expect(JSON.parse(call.json.result.content[0].text).rule_id).toBeTruthy();
+    expect(forwardedMethods()).toEqual(["tools/list"]);
+  });
+
+  it("a REST repo deny does not match tool paths (repo-level restrictions are not applied to tool arguments)", async () => {
+    const t = agentWith("repo-deny", "deny-unmatched", [["/tools/get_*", "allow"], ["/repos/acme/secret/**", "deny"]]);
+    const call = await post(rpc("tools/call", { name: "get_file_contents", arguments: { owner: "acme", repo: "secret" } }), { token: t });
+    expect(call.json.result.content[0].text).toBe("called get_file_contents");
+  });
+
+  it("a generic require_approval gates an explicit grant but never grants on its own", async () => {
+    const gateOnly = agentWith("gate-only", "allow-all", [["/**", "allow", { action: "require_approval" }]]);
+    expect(JSON.parse((await post(rpc("tools/call", { name: "get_me" }), { token: gateOnly })).json.result.content[0].text).error).toBe(
+      "onegate_policy_denied",
+    );
+    const gated = agentWith("gated", "deny-unmatched", [["/tools/**", "allow"], ["/**", "allow", { action: "require_approval" }]]);
+    expect(JSON.parse((await post(rpc("tools/call", { name: "get_me" }), { token: gated })).json.result.content[0].text).error).toBe(
+      "onegate_approval_pending",
+    );
+    expect(h.seen).toHaveLength(0);
+  });
+
+  it("OneGate's check_access answers tool questions with the same opt-in semantics", async () => {
+    const ask = async (t: string, path: string) => {
+      const reply = await viaProxy(h, {
+        host: "onegate.internal",
+        token: t,
+        method: "POST",
+        path: "/mcp",
+        headers: { "content-type": "application/json", accept: "application/json" },
+        body: JSON.stringify(rpc("tools/call", { name: "check_access", arguments: { host: MCP_HOST, method: "POST", path } })),
+      });
+      return reply.json.result.structuredContent as { decision: string };
+    };
+    expect((await ask(openToken, "/tools/get_me")).decision).toBe("denied");
+    const t = agentWith("check-explicit", "deny-unmatched", [["/tools/get_*", "allow"]]);
+    expect((await ask(t, "/tools/get_me")).decision).toBe("allowed");
+    expect((await ask(t, "/tools/merge_pull_request")).decision).toBe("denied");
+  });
+
+  it("explicit namespace rules grant other methods (resources/**)", async () => {
+    const t = agentWith("res", "deny-unmatched", [["/resources/**", "allow"]]);
+    expect((await post(rpc("resources/read", { uri: "repo://x" }), { token: t })).json.result.method).toBe("resources/read");
   });
 });
 

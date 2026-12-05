@@ -13,7 +13,10 @@ import {
   SseRewriter,
   canonicalJson,
   classifyMessage,
+  evaluateMcpVirtual,
   filterToolsList,
+  isExplicitMcpRule,
+  mcpNamespace,
   idKey,
   isSafeMcpRedirect,
   planMcpBody,
@@ -26,6 +29,7 @@ import {
 import { mcpEndpointFor } from "../src/proxy/mcp-gateway.js";
 import { github } from "../src/integrations/github.js";
 import type { Integration } from "../src/integrations/types.js";
+import type { Agent, Rule } from "../src/types.js";
 
 describe("canonicalJson / sha256Canonical", () => {
   it("sorts keys recursively and ignores formatting", () => {
@@ -258,5 +262,50 @@ describe("mcpEndpointFor", () => {
     const both = { id: "x", hosts: ["mcp.example", { host: "mcp.example", path: "/mcp" }], mcp: { endpoints: [{ host: "mcp.example", path: "/mcp" }] } } as unknown as Integration;
     expect(mcpEndpointFor(both, "mcp.example", "/other")).toBeNull();
     expect(mcpEndpointFor({ id: "y", hosts: [] } as unknown as Integration, "mcp.example", "/mcp")).toBeNull();
+  });
+});
+
+describe("evaluateMcpVirtual (opt-in MCP policy)", () => {
+  const agent = { id: "a1", name: "bot", defaultPolicy: "allow-all" } as Agent;
+  let n = 0;
+  const rule = (pathGlob: string, effect: "allow" | "deny", extra: Partial<Rule> = {}): Rule =>
+    ({ id: `r${++n}`, scope: "agent", subjectId: "a1", integrationId: "github", methods: ["*"], pathGlob, effect, ...extra }) as Rule;
+  const req = (path: string) => ({ integrationId: "github", method: "POST", path, host: "api.githubcopilot.com", connectionId: null });
+
+  it("recognizes explicit namespace rules", () => {
+    expect(mcpNamespace("/tools/get_me")).toBe("/tools/");
+    expect(mcpNamespace("/resources/read")).toBe("/resources/");
+    expect(isExplicitMcpRule({ pathGlob: "/tools/get_*" }, "/tools/")).toBe(true);
+    expect(isExplicitMcpRule({ pathGlob: "api.githubcopilot.com/tools/**" }, "/tools/")).toBe(true);
+    for (const g of ["/**", "/*", "**", "/tools", "/tools*", "api.githubcopilot.com", "api.githubcopilot.com/**", "/resources/**"]) {
+      expect(isExplicitMcpRule({ pathGlob: g }, "/tools/")).toBe(false);
+    }
+  });
+
+  it("denies by default even for allow-all agents, and ignores generic allows", () => {
+    expect(evaluateMcpVirtual(agent, [], req("/tools/get_me"))).toMatchObject({ effect: "deny", ruleId: null });
+    expect(evaluateMcpVirtual(agent, [rule("/**", "allow")], req("/tools/get_me")).effect).toBe("deny");
+  });
+
+  it("grants on an explicit allow, and generic or explicit denies still win", () => {
+    const allow = rule("/tools/get_*", "allow");
+    expect(evaluateMcpVirtual(agent, [allow], req("/tools/get_me"))).toMatchObject({ effect: "allow", ruleId: allow.id });
+    expect(evaluateMcpVirtual(agent, [allow], req("/tools/list_issues")).effect).toBe("deny");
+    const deny = rule("/**", "deny");
+    expect(evaluateMcpVirtual(agent, [allow, deny], req("/tools/get_me"))).toMatchObject({ effect: "deny", ruleId: deny.id });
+  });
+
+  it("applies generic approval gates only on top of an explicit grant", () => {
+    const gate = rule("/**", "deny", { action: "require_approval" });
+    expect(evaluateMcpVirtual(agent, [gate], req("/tools/get_me")).requiresApproval).toBeUndefined();
+    const v = evaluateMcpVirtual(agent, [rule("/tools/**", "allow"), gate], req("/tools/get_me"));
+    expect(v).toMatchObject({ effect: "deny", requiresApproval: true, ruleId: gate.id });
+    const explicitGate = rule("/tools/create_issue", "deny", { action: "require_approval" });
+    expect(evaluateMcpVirtual(agent, [explicitGate], req("/tools/create_issue")).requiresApproval).toBe(true);
+  });
+
+  it("reports a lapsed explicit lease", () => {
+    const lapsed = rule("/tools/**", "allow", { expiresAt: new Date(Date.now() - 1000).toISOString() });
+    expect(evaluateMcpVirtual(agent, [lapsed], req("/tools/get_me"))).toMatchObject({ effect: "deny", lapsed: true, lapsedRuleId: lapsed.id });
   });
 });

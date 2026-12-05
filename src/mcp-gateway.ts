@@ -17,7 +17,9 @@
  *   - any other method M (resources/read, prompts/get, completion/complete,
  *     ...)                                  -> POST /M
  * evaluated on the endpoint's host, so host-qualified rules such as
- * `api.githubcopilot.com/tools/get_*` apply.
+ * `api.githubcopilot.com/tools/get_*` apply. Virtual paths are OPT-IN (see
+ * evaluateMcpVirtual): only rules that explicitly target the namespace grant
+ * them; generic rules and allow-all agents never do, generic denies still bite.
  *
  * Every forwarded message is the gateway's own re-serialization of what it
  * parsed and evaluated, never the agent's raw bytes, so duplicate keys or
@@ -29,6 +31,8 @@ import type http from "node:http";
 import { StringDecoder } from "node:string_decoder";
 import { Transform, type TransformCallback } from "node:stream";
 import { HOP_BY_HOP } from "./proxy/forward.js";
+import { evaluate, parseHostQualifiedGlob, type PolicyRequest, type PolicyResult } from "./policy.js";
+import type { Agent, Rule } from "./types.js";
 
 export type JsonRpcId = string | number;
 
@@ -210,6 +214,50 @@ export function classifyMessage(raw: unknown): McpItem {
     tool: null,
     paramsHash: sha256Canonical(params),
   };
+}
+
+/**
+ * The namespace prefix of a virtual path: `/tools/` for `/tools/get_me`,
+ * `/resources/` for `/resources/read`.
+ */
+export function mcpNamespace(vpath: string): string {
+  return `/${vpath.split("/")[1] ?? ""}/`;
+}
+
+/**
+ * True when a rule's path glob (after any host qualifier) explicitly targets
+ * `namespace`, e.g. `/tools/get_*`, `/tools/**` or
+ * `api.githubcopilot.com/tools/**` for `/tools/`. Generic globs (`/**`, `/*`,
+ * `**`, a bare host) never do.
+ */
+export function isExplicitMcpRule(rule: Pick<Rule, "pathGlob">, namespace: string): boolean {
+  const hq = parseHostQualifiedGlob(rule.pathGlob);
+  return (hq ? hq.pathGlob : rule.pathGlob).startsWith(namespace);
+}
+
+/**
+ * Policy for an MCP virtual path (`/tools/<name>`, `/<method>`). MCP access is
+ * opt-in, without changing REST semantics:
+ *
+ *  - Only rules whose glob explicitly targets the path's namespace can GRANT
+ *    (allow, or a require_approval hold that leads to a one-time allow). A
+ *    generic allow (`/**`) or an `allow-all` default policy never grants a tool.
+ *  - Every plain DENY rule applies, generic or explicit (fail closed): a
+ *    `/**` deny still refuses every tool.
+ *  - A generic require_approval rule applies only on top of an explicit grant
+ *    (it gates what is granted; it cannot grant on its own).
+ *  - The default is deny, whatever the agent's default policy.
+ */
+export function evaluateMcpVirtual(agent: Agent, rules: Rule[], req: PolicyRequest, nowMs: number = Date.now()): PolicyResult {
+  const ns = mcpNamespace(req.path);
+  const strict: Agent = { ...agent, defaultPolicy: "deny-unmatched" };
+  const isGate = (r: Rule) => r.action === "require_approval";
+  const isPlainDeny = (r: Rule) => r.effect === "deny" && !isGate(r);
+  const explicitGrants = rules.filter((r) => !isPlainDeny(r) && isExplicitMcpRule(r, ns));
+  const granted = evaluate(strict, explicitGrants, req, nowMs);
+  const genericGates =
+    granted.effect === "allow" || granted.requiresApproval ? rules.filter((r) => isGate(r) && !isExplicitMcpRule(r, ns)) : [];
+  return evaluate(strict, [...rules.filter(isPlainDeny), ...explicitGrants, ...genericGates], req, nowMs);
 }
 
 /** Parses and classifies a POST body. */

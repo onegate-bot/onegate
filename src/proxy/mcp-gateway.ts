@@ -7,7 +7,8 @@
  * Per POST: read the body (bounded), classify each JSON-RPC message
  * (src/mcp-gateway.ts), resolve the app connection once, then decide each
  * message with the ordinary policy engine (tools/call as virtual
- * `POST /tools/<name>` on the endpoint host). Denied calls are answered by
+ * `POST /tools/<name>` on the endpoint host, opt-in: see evaluateMcpVirtual).
+ * Denied calls are answered by
  * OneGate (a tool result with isError: true, or a JSON-RPC error) and never
  * forwarded; the allowed remainder is re-serialized and forwarded with the
  * integration's credential via forwardUpstream. The upstream answer has its
@@ -25,12 +26,13 @@ import type { Store } from "../store/db.js";
 import type { Agent, Connection, Credential } from "../types.js";
 import type { Integration, PathScopedHost } from "../integrations/types.js";
 import { pathScopeMatches } from "../integrations/types.js";
-import { evaluate, type PolicyResult } from "../policy.js";
+import type { PolicyResult } from "../policy.js";
 import { DISCOVERY_HOST } from "../discovery.js";
 import {
   MCP_GATEWAY_ERRORS,
   MCP_GATEWAY_MAX_RESPONSE_BYTES,
   SseRewriter,
+  evaluateMcpVirtual,
   filterToolsList,
   idKey,
   isSafeMcpRedirect,
@@ -224,7 +226,7 @@ export async function serveMcpGateway(deps: McpGatewayDeps, r: McpGatewayRequest
 
   const rules = deps.store.rulesForAgent(agent);
   const decide = (vpath: string): PolicyResult =>
-    evaluate(agent, rules, { integrationId: integration.id, method: "POST", path: vpath, host, connectionId: connection?.id ?? null });
+    evaluateMcpVirtual(agent, rules, { integrationId: integration.id, method: "POST", path: vpath, host, connectionId: connection?.id ?? null });
   const visibleTool = (name: string): boolean => {
     const v = decide(`/tools/${name}`);
     return v.effect === "allow" || v.requiresApproval === true;
@@ -440,7 +442,7 @@ function decideItem(
     payload = {
       error: "onegate_policy_denied",
       message: `OneGate policy does not allow agent "${agent.name}" to call ${subject}. The call was not sent. ${
-        verdict.ruleId ? "An explicit deny rule matched." : "No rule allows it; your owner can add an allow rule for it."
+        verdict.ruleId ? "An explicit deny rule matched." : `MCP access is opt-in and no rule targeting ${item.tool ? `/tools/${item.tool}` : `/${item.method}`} allows it; your owner can add one (broad rules such as /** do not cover MCP).`
       }`,
       ...(verdict.ruleId ? { rule_id: verdict.ruleId } : {}),
       ...(connect
