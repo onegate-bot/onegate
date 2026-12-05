@@ -41,6 +41,7 @@ import {
   readBody,
   respondBodyTooLarge,
 } from "./forward.js";
+import { mcpEndpointFor, refuseOutsideEndpoint, serveMcpGateway, type McpGatewayDeps } from "./mcp-gateway.js";
 
 // Moved to ./forward.ts; re-exported so existing importers keep working.
 export { forwardHeaders, pipeUpstreamResponse };
@@ -1446,6 +1447,32 @@ export class GatewayProxy {
       this.pickCandidate(this.opts.registry.resolveHostPathCandidates(host, path)) ??
       ctx.integration;
 
+    // Integrations that front a remote MCP server: requests under an MCP
+    // endpoint get per-message policy (src/proxy/mcp-gateway.ts) instead of the
+    // HTTP-level decision below. Only integrations marked `mcp` take this
+    // branch; for everything else this is a no-op.
+    if (integration.mcp) {
+      const mcp = mcpEndpointFor(integration, host, path);
+      if (mcp?.kind === "outside") {
+        refuseOutsideEndpoint(this.opts.store, res, agent, integration, host, method, path);
+        return;
+      }
+      if (mcp?.kind === "endpoint") {
+        await serveMcpGateway(this.mcpGatewayDeps(), {
+          req,
+          res,
+          agent,
+          integration,
+          host,
+          port,
+          path,
+          forwardPath,
+          endpoint: mcp.endpoint,
+        });
+        return;
+      }
+    }
+
     const rules = this.opts.store.rulesForAgent(agent);
     const verdict = evaluate(agent, rules, { integrationId: integration.id, method, path, host });
 
@@ -1735,34 +1762,7 @@ export class GatewayProxy {
         }
       : this.opts.store.getCredential(integration.id);
     if (!credential) {
-      this.opts.store.audit({
-        agentId: agent.id,
-        agentName: agent.name,
-        integrationId: integration.id,
-        host,
-        method,
-        path,
-        decision: "no_credential",
-        status: 502,
-      });
-      this.maybeNotifyOwner(agent, integration, "no_credential");
-      const connect = this.connectUrlFor(agent, integration);
-      res.writeHead(502, { "content-type": "application/json" });
-      res.end(
-        JSON.stringify({
-          error: "onegate_no_credential",
-          message: connect
-            ? `No credential connected for integration "${integration.id}". Open the connect_url to connect it, then retry.`
-            : `No credential connected for integration "${integration.id}". Connect it in the OneGate admin UI.`,
-          ...(connect
-            ? {
-                connect_url: connect.url,
-                connect_expires_at: connect.expiresAt,
-                hint: "Show connect_url to your owner as a bare link. Opening it lets them connect this integration to you, then retry the request.",
-              }
-            : {}),
-        }),
-      );
+      this.respondNoCredential(res, agent, integration, host, method, path);
       return;
     }
 
@@ -1791,6 +1791,72 @@ export class GatewayProxy {
         approvedBy,
       },
     );
+  }
+
+  /**
+   * Audits `no_credential`, notifies the owner and answers
+   * `502 onegate_no_credential` (with a connect link when the integration has
+   * a connect flow). Shared by the HTTP path and the MCP gateway.
+   */
+  private respondNoCredential(
+    res: http.ServerResponse,
+    agent: Agent,
+    integration: Integration,
+    host: string,
+    method: string,
+    path: string,
+  ): void {
+    this.opts.store.audit({
+      agentId: agent.id,
+      agentName: agent.name,
+      integrationId: integration.id,
+      host,
+      method,
+      path,
+      decision: "no_credential",
+      status: 502,
+    });
+    this.maybeNotifyOwner(agent, integration, "no_credential");
+    const connect = this.connectUrlFor(agent, integration);
+    res.writeHead(502, { "content-type": "application/json" });
+    res.end(
+      JSON.stringify({
+        error: "onegate_no_credential",
+        message: connect
+          ? `No credential connected for integration "${integration.id}". Open the connect_url to connect it, then retry.`
+          : `No credential connected for integration "${integration.id}". Connect it in the OneGate admin UI.`,
+        ...(connect
+          ? {
+              connect_url: connect.url,
+              connect_expires_at: connect.expiresAt,
+              hint: "Show connect_url to your owner as a bare link. Opening it lets them connect this integration to you, then retry the request.",
+            }
+          : {}),
+      }),
+    );
+  }
+
+  /** Collaborators of the MCP gateway, bound to this proxy. */
+  private mcpGatewayDeps(): McpGatewayDeps {
+    return {
+      store: this.opts.store,
+      log: this.log,
+      forward: {
+        store: this.opts.store,
+        log: this.log,
+        upstreamAgent: this.upstreamAgent,
+        upstreamTls: this.opts.upstreamTls,
+        upstreamLookup: this.opts.upstreamLookup,
+        noteCredentialOutcome: (...args) => this.noteCredentialOutcome(...args),
+      },
+      resolveConnection: (...args) => this.resolveConnectionForRequest(...args),
+      respondNoCredential: (...args) => this.respondNoCredential(...args),
+      connectUrlFor: (agent, integration) => this.connectUrlFor(agent, integration),
+      renewalUrlFor: (agent, integration, ruleId) => this.renewalUrlFor(agent, integration, ruleId),
+      pendingApprovalFor: (...args) => this.pendingApprovalFor(...args),
+      maybeNotifyOwner: (agent, integration, reason, opts) => this.maybeNotifyOwner(agent, integration, reason, opts),
+      agentRelaysOwnerLinks: () => this.agentRelaysOwnerLinks(),
+    };
   }
 
   /**

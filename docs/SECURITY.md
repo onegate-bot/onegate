@@ -6,7 +6,7 @@
 
 **The blast radius.** Per-agent and per-project rules bound what each agent can do, by integration, HTTP method and path. A compromised research agent allowed `GET /gmail/**` cannot send mail or touch Drive even though the underlying Google credential could.
 
-**The record.** Every decision (allow, deny, passthrough, auth failure, missing credential) is one audit row with agent, method, host, path and upstream status.
+**The record.** Every decision (allow, deny, passthrough, auth failure, missing credential) is one audit row with agent, method, host, path and upstream status. Calls to a remote MCP server through the gateway are one row per tool call, with the tool name and a hash of the arguments, never the arguments.
 
 ## What OneGate does NOT protect against
 
@@ -59,6 +59,19 @@ OneGate's MCP server ([MCP.md](MCP.md)) is a second way into the agent self-serv
 - **Bounded and opaque on failure.** Bodies are capped at 64 KiB and batches at 16 messages. Internal errors answer a generic JSON-RPC `-32603`; the detail stays in the gateway log. A request with an `Origin` header (a browser) is refused.
 - **Audited without arguments.** Each tool call is an `mcp_tool` audit row with the tool name; hosts, paths and other arguments are not stored. A bad token on the direct endpoint is an `auth_failed` row.
 - **Direct endpoint is opt-in.** `https://onegate.internal/mcp` inside the proxy tunnel is always on. The direct `http://<gateway>:<proxy port>/mcp` endpoint is **off by default** and served only with `ONEGATE_MCP_DIRECT=1` (or `true`). While it is off, the proxy port answers `/mcp` with the same `501` as any other plain request. Enabled, it takes the agent's token as a plain-HTTP Bearer header, in clear on the proxy port. `Proxy-Authorization` already crosses that port the same way, but the endpoint is one more route that accepts the token. Enable it only when the proxy port is on a trusted network (or behind TLS). The gateway prints an `mcp:` line at startup when it is on.
+
+## MCP gateway (remote MCP servers)
+
+For an integration marked as MCP (today: GitHub's remote MCP server at `api.githubcopilot.com/mcp`), OneGate is MCP-aware rather than a plain HTTP forwarder ([MCP.md](MCP.md#mcp-gateway)):
+
+- **The agent holds no vendor token.** The `github` integration's credential is injected upstream; the agent's own `Authorization` header is dropped. `WWW-Authenticate` challenges and `Set-Cookie` are stripped, an upstream `401` becomes a `502` that tells the agent to ask its owner, and redirects off the MCP endpoint are refused, so the agent's MCP client is never prompted to log in or handed a token.
+- **Credential confined to the endpoint.** Only the `/mcp` prefix of `api.githubcopilot.com` is gatewayed; any other path on that host (OAuth metadata, the Copilot API) gets `404` and never sees the PAT.
+- **Per-tool policy, decided before anything is sent.** Each `tools/call` is evaluated as `POST /tools/<name>` with the ordinary rules (deny, require_approval, leases, connection scoping). A denied call is answered by OneGate and never forwarded; in a batch, only the allowed messages are forwarded. Methods other than protocol plumbing (`initialize`, `ping`, `logging/setLevel`, `notifications/*`, `tools/list`) are evaluated as `POST /<method>`, so `resources/read` cannot bypass tool rules unless a rule allows it.
+- **What is forwarded is what was evaluated.** OneGate forwards its own re-serialization of the parsed messages, so a parser differential (duplicate keys, odd whitespace) cannot make the vendor execute a different call than policy saw. Tool and method names are restricted to a safe character set, so a name always maps to one literal path segment.
+- **Discovery is filtered too.** `tools/list` results (JSON or Server-Sent Events, every page) only list tools the agent may call. If a response that needs filtering cannot be inspected (compressed, oversized, not JSON), OneGate fails closed. The server-to-client GET stream is refused (`405`), so a stream resumption cannot replay an unfiltered list.
+- **Approvals bind the arguments.** A held tool call is bound to the tool and the SHA-256 of its canonical arguments; approving one call does not approve the same tool with different arguments.
+- **Audit without arguments.** One row per request, path `/tools/<name>?args_sha256=<hex>`; argument values are never stored or logged.
+- **Residual risks.** Tool results are content and are relayed unfiltered: an allowed tool can return whatever the token can read. Existing broad GitHub allow rules (`/**`, or an `allow-all` agent) also allow every MCP tool, and a REST-path deny does not block the equivalent tool, so write tool rules explicitly. Adding `api.githubcopilot.com` to the GitHub integration means CONNECTs to that host are now TLS-terminated (they used to be opaque passthrough).
 
 ## Trust and the root CA
 

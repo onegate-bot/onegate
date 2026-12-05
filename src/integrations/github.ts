@@ -5,16 +5,25 @@
  *  - api.github.com / uploads.github.com → `Authorization: Bearer <pat>`
  *  - github.com / codeload.github.com (git smart HTTP, archive downloads)
  *    → `Authorization: Basic x-access-token:<pat>`
+ *  - api.githubcopilot.com/mcp (GitHub's remote MCP server)
+ *    → `Authorization: Bearer <pat>`. Only the `/mcp` prefix is claimed and it
+ *    is handled by the MCP gateway (per-tool policy, filtered tools/list, see
+ *    docs/MCP.md). The rest of that host (the Copilot API) is refused, never
+ *    forwarded with the PAT.
  */
 
 import type { Integration, InjectionContext } from "./types.js";
 
 const GIT_HOSTS = new Set(["github.com", "codeload.github.com"]);
 
+/** GitHub's remote MCP server: https://api.githubcopilot.com/mcp/ (and /mcp/x/<toolset>, /mcp/readonly, ...). */
+export const GITHUB_MCP_ENDPOINT = { host: "api.githubcopilot.com", path: "/mcp" };
+
 export const github: Integration = {
   id: "github",
   title: "GitHub",
-  hosts: ["api.github.com", "uploads.github.com", "github.com", "codeload.github.com"],
+  hosts: ["api.github.com", "uploads.github.com", "github.com", "codeload.github.com", GITHUB_MCP_ENDPOINT],
+  mcp: { endpoints: [GITHUB_MCP_ENDPOINT] },
   category: "Developer",
   credentialFields: [{ key: "pat", label: "Personal access token", secret: true }],
   connect: {

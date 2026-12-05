@@ -27,6 +27,8 @@ export default defineConfig({
         branches: 88,
         "src/proxy/**": { lines: 90, statements: 90, functions: 90, branches: 85 },
         "src/proxy/forward.ts": { lines: 90, statements: 90, functions: 90, branches: 85 },
+        "src/proxy/mcp-gateway.ts": { lines: 90, statements: 90, functions: 90, branches: 85 },
+        "src/mcp-gateway.ts": { lines: 90, statements: 90, functions: 90, branches: 85 },
         "src/admin/**": { lines: 90, statements: 90, functions: 90, branches: 85 },
         "src/cli/**": { lines: 90, statements: 90, functions: 90, branches: 85 },
         "src/cluster/**": { lines: 90, statements: 90, functions: 90, branches: 85 },

@@ -79,3 +79,119 @@ claude mcp add --transport http onegate http://gateway-host:8443/mcp \
 - Bodies are capped at 64 KiB, like the other agent self-service endpoint (`413` beyond). The request must be `Content-Type: application/json`, and a request carrying an `Origin` header (a browser) is refused with `403`.
 - Errors: `-32700` parse error, `-32600` invalid request, `-32601` unknown method, `-32602` bad params or unknown tool, `-32603` internal error (the detail is logged on the gateway, never returned), `-32001` missing or invalid token. Problems a tool can explain (bad arguments, rate limit, unknown approval) come back as a tool result with `isError: true`.
 - Each `tools/call` writes one audit row: decision `mcp_tool`, path `/mcp/tools/<name>` (`unknown` for a name that is not a tool), status `200` or `400` for a tool error. Arguments are never recorded, since a host or path can carry sensitive data.
+
+## MCP gateway
+
+The sections above are about OneGate's **own** MCP server. OneGate also sits in front of **remote** MCP servers of integrations marked as MCP, and applies policy per tool. The first one is GitHub's remote MCP server, `https://api.githubcopilot.com/mcp/` (including its toolset URLs such as `/mcp/x/issues`, `/mcp/readonly` and `/mcp/x/repos/readonly`).
+
+The agent points its MCP client at GitHub's URL as usual, with its traffic going through the proxy (`HTTPS_PROXY` plus the OneGate root CA, as for every other integration). It sends **no GitHub token**: OneGate injects the `github` integration's credential (the stored PAT, or the agent's selected `github` app connection) as `Authorization: Bearer`, the form GitHub documents for the remote server. Any `Authorization` header the agent sends is dropped.
+
+```json
+{
+  "mcpServers": {
+    "github": { "type": "http", "url": "https://api.githubcopilot.com/mcp/" }
+  }
+}
+```
+
+### Per-tool rules
+
+There is no new rule type. Each JSON-RPC message is evaluated with the ordinary policy engine as a virtual request on the MCP host, method `POST`, under integration `github`:
+
+| JSON-RPC message | Virtual request | Treatment |
+|---|---|---|
+| `tools/call` with `name: N` | `POST /tools/N` | Evaluated. Allowed: forwarded. Denied: answered by OneGate, never sent. |
+| `tools/list` | (none) | Forwarded; tools whose `/tools/<name>` the agent may not call are removed from the result. |
+| `initialize`, `ping`, `logging/setLevel`, every `notifications/*`, client responses to server requests | (none) | Protocol plumbing: forwarded without a decision. |
+| any other method `M` (`resources/read`, `resources/list`, `prompts/get`, `completion/complete`, ...) | `POST /M` | Evaluated like a tool call. Denied: JSON-RPC error `-32003`. |
+
+Rules use host-qualified globs (or plain path globs on integration `github`). Deny beats allow, `require_approval` holds, leases lapse, exactly as for HTTP:
+
+```sh
+# Read-only GitHub tools
+onegate rules add --scope agent --subject <agentId> --integration github --effect allow --methods POST \
+  --path 'api.githubcopilot.com/tools/get_*'
+onegate rules add --scope agent --subject <agentId> --integration github --effect allow --methods POST \
+  --path 'api.githubcopilot.com/tools/list_*'
+onegate rules add --scope agent --subject <agentId> --integration github --effect allow --methods POST \
+  --path 'api.githubcopilot.com/tools/search_*'
+# Pull-request work, but never merging
+onegate rules add --scope agent --subject <agentId> --integration github --effect allow --methods POST \
+  --path 'api.githubcopilot.com/tools/*_pull_request*'
+onegate rules add --scope agent --subject <agentId> --integration github --effect deny --methods POST \
+  --path 'api.githubcopilot.com/tools/merge_pull_request'
+# Opening issues needs the owner's approval, per call and per arguments
+onegate rules add --scope agent --subject <agentId> --integration github --effect allow --methods POST \
+  --path 'api.githubcopilot.com/tools/create_issue' --action require_approval
+# Repository content through MCP resources
+onegate rules add --scope agent --subject <agentId> --integration github --effect allow --methods POST \
+  --path 'api.githubcopilot.com/resources/**'
+```
+
+Things to know when writing them:
+
+- **Existing broad GitHub rules cover MCP too.** An allow on integration `github`, path `/**` and methods `*` (or an `allow-all` agent) allows every GitHub MCP tool. A REST deny such as `/repos/*/*/pulls/*/merge` does **not** block the `merge_pull_request` tool: write the tool rule as well.
+- **Tool names are literal path segments.** Only names of 1 to 128 characters from `A-Z a-z 0-9 _ - .` (not starting with `.` or `-`) are evaluated and forwarded; a call with any other name is refused with `-32602`, and such tools are hidden from `tools/list`. Allow globs are case-sensitive and deny globs case-insensitive, as for paths.
+- `check_access` on OneGate's own MCP server answers per-tool questions: `{ "host": "api.githubcopilot.com", "method": "POST", "path": "/tools/merge_pull_request" }`.
+
+### What the agent sees when a call is refused
+
+A denied `tools/call` gets a normal tool result with `isError: true`, so the model reads why. The text is JSON with the same fields as the HTTP 403 body:
+
+```json
+{ "jsonrpc": "2.0", "id": 7, "result": { "isError": true, "content": [{ "type": "text", "text": "<payload as JSON>" }] } }
+```
+
+where the payload is, for example:
+
+```json
+{
+  "error": "onegate_policy_denied",
+  "message": "OneGate policy does not allow agent \"bot\" to call the GitHub MCP tool \"merge_pull_request\". The call was not sent. An explicit deny rule matched.",
+  "rule_id": "rul_..."
+}
+```
+
+- `onegate_policy_denied`: an explicit deny (`rule_id`), or no rule allows it. In the default-deny case the owner is notified (deduped) and the agent gets the `connect_url` the HTTP path offers.
+- `onegate_approval_pending`: a `require_approval` rule held it. The approval is bound to the agent, host, the virtual path and the SHA-256 of the canonical arguments, so the owner approves this tool **with these arguments**. After approval, calling the same tool with the same arguments (any JSON-RPC id, any key order) goes through once. `approval_status_url` is returned; the decision link only in legacy relay mode.
+- `onegate_lease_expired`: the agent's time-boxed GitHub access lapsed.
+
+A denied notification (`tools/call` without an id) is dropped. In a batch every message is decided on its own: the allowed ones are forwarded as a new batch, the denied ones never leave OneGate, and OneGate's replies are merged into the upstream answer (JSON array, or extra SSE events ahead of the upstream stream).
+
+### Transport handling
+
+- **POST** bodies must be `application/json`, uncompressed, at most `ONEGATE_MAX_BUFFERED_BODY` (32 MiB by default, `413` beyond). Batches are capped at 16 messages. OneGate forwards its own re-serialization of the messages it evaluated, never the agent's raw bytes, so duplicate JSON keys cannot make GitHub see a different call than policy did.
+- **Responses** are relayed as is when nothing needs changing. When the request had a `tools/list` (or OneGate has replies to merge), the response is inspected: `application/json` is buffered (16 MiB cap) and rewritten; `text/event-stream` is parsed event by event by a hand-written SSE parser (16 MiB per event), and only `data` that is a `tools/list` result is rewritten; other events, ids and comments pass through. OneGate asks for `accept-encoding: identity`. A compressed, oversized, non-JSON or invalid answer that must be inspected fails closed (`502 onegate_mcp_bad_upstream_response`, or the stream is cut).
+- **GET** (the optional server-to-client SSE stream) gets `405`, which the spec defines as "no stream here". Server notifications such as `tools/list_changed` therefore do not arrive outside a POST, and a `Last-Event-ID` resumption cannot replay an unfiltered `tools/list` result. **DELETE** (session end) is forwarded.
+- `Mcp-Session-Id` and `MCP-Protocol-Version` pass through both ways. GitHub's own `X-MCP-Toolsets`, `X-MCP-Tools`, `X-MCP-Readonly` and `X-MCP-Lockdown` request headers pass through too; they can only narrow what GitHub offers, and policy applies regardless.
+
+### No login prompts, no tokens to the agent
+
+- `WWW-Authenticate` (GitHub's Bearer challenge with `resource_metadata` pointing at its OAuth protected-resource metadata) and `Set-Cookie` are stripped from every MCP response.
+- An upstream `401` becomes `502 onegate_upstream_auth_failed` ("ask your owner to reconnect"), so the agent's MCP client never starts an OAuth flow. The `401` still counts toward benching a failing app connection.
+- A redirect is relayed only within the MCP endpoint on the same host; anything else (a login page, an authorization server) becomes `502 onegate_upstream_redirect_blocked`.
+- Only the `/mcp` prefix of `api.githubcopilot.com` is gatewayed. Every other path on that host, including `/.well-known/oauth-protected-resource/...` and the Copilot API, gets `404 onegate_not_mcp_endpoint` and is never sent the PAT.
+
+### Audit
+
+One row per JSON-RPC request, never argument values:
+
+| Row | `decision` | `path` | `status` |
+|---|---|---|---|
+| allowed `tools/call` | `allow` (with `rule_id`, `approval_id` when an approval let it through) | `/tools/<name>?args_sha256=<hex>` | upstream status |
+| denied `tools/call` | `deny` | `/tools/<name>?args_sha256=<hex>` | `403` |
+| other evaluated method | `allow` / `deny` | `/<method>` | upstream / `403` |
+| plumbing request, `tools/list` | `allow` | `/initialize`, `/ping`, `/tools/list`, ... | upstream status |
+| POST with only notifications/responses, DELETE | `allow` | the HTTP path (`/mcp/`) | upstream status |
+
+`args_sha256` is the SHA-256 of the arguments as canonical JSON (keys sorted recursively, no whitespace), so identical calls can be correlated without recording what they contained. Unlike OneGate's own tools (`mcp_tool`), these rows use the ordinary `allow` and `deny` decisions, with host `api.githubcopilot.com` and integration `github`.
+
+### Scopes
+
+GitHub does not list scopes for the remote server; each tool needs whatever its REST or GraphQL calls need. The `github` integration's connect guidance (classic `repo`, plus `read:org`; or fine-grained Contents, Issues, Pull requests, Metadata) covers the repository, issue and pull-request tools. Tools for other areas need more on the stored token, for example `security_events` (code scanning, Dependabot, secret scanning), `gist`, `project`, `notifications`, `read:packages`, or `workflow` / Actions permissions. OneGate does not request or add scopes: a tool the token cannot use returns GitHub's own error. Widen the token deliberately, and keep the rules narrower than the token.
+
+### Not supported (yet)
+
+- The direct `http://<gateway>:8443/mcp` endpoint is OneGate's own server only; it does not proxy remote MCP servers. Use the proxy path.
+- The server-to-client GET stream (see above).
+- Remote MCP servers other than GitHub's. Another integration opts in by declaring `mcp: { endpoints: [{ host, path }] }` and the same path-scoped claim in `hosts`.

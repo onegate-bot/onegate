@@ -226,6 +226,23 @@ export interface PathScopedHost {
  */
 export type HostClaim = string | PathScopedHost;
 
+/**
+ * Marks an integration as fronting a remote MCP server (Streamable HTTP). The
+ * proxy then handles requests under each endpoint as MCP, not as plain HTTP:
+ * every JSON-RPC `tools/call` is evaluated as a virtual `POST /tools/<name>`
+ * on the endpoint host, `tools/list` results are filtered by the same policy,
+ * and upstream auth challenges are stripped (see src/mcp-gateway.ts).
+ *
+ * Each endpoint must also be listed in `hosts` (normally as the same
+ * path-scoped claim), so the host is TLS-terminated and the credential
+ * injected is this integration's own. A request to an endpoint host outside
+ * every endpoint prefix is refused when the integration does not also claim
+ * that host bare: the host is only gatewayed for MCP.
+ */
+export interface McpGatewayMeta {
+  endpoints: PathScopedHost[];
+}
+
 export interface Integration {
   id: string;
   title: string;
@@ -263,6 +280,8 @@ export interface Integration {
   needsBody?: boolean;
   /** Present on LLM vendor integrations, enables per-agent connection routing. */
   llm?: LlmMeta;
+  /** Present on integrations that front a remote MCP server (see McpGatewayMeta). */
+  mcp?: McpGatewayMeta;
   /**
    * True when this integration also ships as a self-managed deployment, so a
    * connection may carry an owner-supplied `instanceOrigin` (an https origin

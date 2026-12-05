@@ -409,6 +409,64 @@ describe("forwardUpstream", () => {
   });
 });
 
+describe("forwardUpstream caller hooks (body, audit, respond)", () => {
+  it("sends an already-buffered body instead of reading req, with an exact content-length", async () => {
+    const { d } = deps();
+    let injectedBody: Buffer | undefined;
+    await run(
+      d,
+      {
+        method: "POST",
+        body: Buffer.from("rewritten"),
+        integration: integration({
+          inject: (ctx: InjectionContext) => {
+            injectedBody = ctx.body;
+            ctx.headers.authorization = "Bearer real-secret";
+          },
+        }),
+      },
+      // The caller already consumed the agent's body.
+      { method: "POST", headers: { "transfer-encoding": "chunked" } },
+    );
+    expect(injectedBody?.toString()).toBe("rewritten");
+    expect(seen[0]!.body).toBe("rewritten");
+    expect(seen[0]!.headers["content-length"]).toBe("9");
+    expect(seen[0]!.headers["transfer-encoding"]).toBeUndefined();
+  });
+
+  it("prefers a redeemed approval's body over a caller body", async () => {
+    const { d } = deps();
+    await run(d, { method: "POST", body: Buffer.from("caller"), approvedBy: { id: "apr_2", body: Buffer.from("approved") } }, { method: "POST" });
+    expect(seen[0]!.body).toBe("approved");
+  });
+
+  it("calls the audit hook with the upstream status instead of writing the allow row", async () => {
+    const { d, audit } = deps();
+    const hook = vi.fn();
+    await run(d, { audit: hook });
+    expect(hook).toHaveBeenCalledWith(201);
+    expect(audit).not.toHaveBeenCalled();
+  });
+
+  it("hands the upstream response to the respond hook after bookkeeping", async () => {
+    const { d, audit, noteCredentialOutcome } = deps();
+    const conn = { id: "conn_1", name: "work" } as Connection;
+    const reply = await run(d, {
+      selectedConnection: conn,
+      respond: (upRes, res) => {
+        upRes.resume();
+        res.writeHead(299, { "x-hooked": String(upRes.statusCode) });
+        res.end("hooked");
+      },
+    });
+    expect(reply.status).toBe(299);
+    expect(reply.headers["x-hooked"]).toBe("201");
+    expect(reply.body).toBe("hooked");
+    expect(audit).toHaveBeenCalledTimes(1);
+    expect(noteCredentialOutcome).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("readBody", () => {
   it("rejects with BodyTooLargeError past the limit", async () => {
     const req = new http.IncomingMessage(null as never);

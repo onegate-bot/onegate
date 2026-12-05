@@ -221,6 +221,24 @@ export interface UpstreamForwardRequest {
   selectedConnection: Connection | null;
   /** A redeemed approval: its already-buffered body is replayed, never re-read. */
   approvedBy: { id: string; body: Buffer } | null;
+  /**
+   * A body the caller already read (and possibly rewrote) from `req`: sent
+   * instead of reading `req`, with an exact content-length, and handed to
+   * inject as `ctx.body`. A redeemed approval's body takes precedence. Omitted:
+   * the body is streamed (or buffered for `needsBody`) exactly as before.
+   */
+  body?: Buffer;
+  /**
+   * Replaces the default `allow` audit row. Called once, when the upstream
+   * answers, with its status. Omitted: one `allow` row as before.
+   */
+  audit?: (status: number | null) => void;
+  /**
+   * Takes over writing the agent response once the upstream answers (after the
+   * audit and credential-outcome bookkeeping). Omitted: the vendor's status and
+   * non-hop-by-hop headers are copied and the body is streamed through.
+   */
+  respond?: (upRes: http.IncomingMessage, res: http.ServerResponse, upstream: http.ClientRequest) => void;
 }
 
 /**
@@ -250,9 +268,10 @@ export async function forwardUpstream(deps: UpstreamForwardDeps, request: Upstre
 
   // Integrations that sign the payload (e.g. AWS SigV4) need the body
   // before headers can be finalized, so it is buffered up front (bounded).
-  // A redeemed approval already buffered (and hash-checked) it. Everyone else
+  // A redeemed approval already buffered (and hash-checked) it, and a caller
+  // that inspected the body (the MCP gateway) passes it in. Everyone else
   // keeps the pure streaming path.
-  let body: Buffer | undefined = approvedBy?.body;
+  let body: Buffer | undefined = approvedBy?.body ?? request.body;
   if (body === undefined && integration.needsBody) {
     try {
       body = await readBody(req, maxBufferedBody());
@@ -302,25 +321,33 @@ export async function forwardUpstream(deps: UpstreamForwardDeps, request: Upstre
       ...deps.upstreamTls,
     },
     (upRes) => {
-      deps.store.audit({
-        agentId: agent.id,
-        agentName: agent.name,
-        integrationId: integration.id,
-        host,
-        method,
-        path,
-        decision: "allow",
-        ruleId,
-        status: upRes.statusCode ?? null,
-        connectionId: selectedConnection?.id ?? null,
-        connectionName: selectedConnection?.name ?? null,
-        approvalId: approvedBy?.id ?? null,
-      });
+      if (request.audit) {
+        request.audit(upRes.statusCode ?? null);
+      } else {
+        deps.store.audit({
+          agentId: agent.id,
+          agentName: agent.name,
+          integrationId: integration.id,
+          host,
+          method,
+          path,
+          decision: "allow",
+          ruleId,
+          status: upRes.statusCode ?? null,
+          connectionId: selectedConnection?.id ?? null,
+          connectionName: selectedConnection?.name ?? null,
+          approvalId: approvedBy?.id ?? null,
+        });
+      }
       // App requests are not retried (their body may be streamed), but the
       // outcome still counts, so a revoked app credential is benched and the
       // next request resolves to the next granted connection.
       if (selectedConnection) {
         deps.noteCredentialOutcome(selectedConnection, upRes.statusCode, agent, integration, host, method, path);
+      }
+      if (request.respond) {
+        request.respond(upRes, res, upstream);
+        return;
       }
       const outHeaders: http.OutgoingHttpHeaders = {};
       for (const [k, v] of Object.entries(upRes.headers)) {
