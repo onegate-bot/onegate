@@ -7,7 +7,8 @@
  *     discovery endpoint (the proxy authenticated the tunnel), and
  *   - http://<gateway>:<proxy port>/mcp as a plain request to the proxy
  *     listener with `Authorization: Bearer og_...`, for MCP clients that take a
- *     URL and headers but cannot be pointed through an HTTPS proxy.
+ *     URL and headers but cannot be pointed through an HTTPS proxy. Opt-in
+ *     (ONEGATE_MCP_DIRECT, see mcpDirectFromEnv), off by default.
  *
  * The server is stateless: no Mcp-Session-Id, no server-to-client stream (GET
  * answers 405), every POST is answered with application/json. Tools live in
@@ -25,6 +26,20 @@ import type { Agent } from "./types.js";
 import { TOOLS, TOOLS_BY_NAME, type SelfMintOutcome } from "./mcp-tools.js";
 
 export const MCP_PATH = "/mcp";
+
+/** Opt-in env var for the direct (non-tunnel) endpoint on the proxy port. */
+export const MCP_DIRECT_ENV = "ONEGATE_MCP_DIRECT";
+
+/**
+ * True only when ONEGATE_MCP_DIRECT is exactly "1" or "true". Off by default:
+ * the direct endpoint carries the og_ token as a plain-HTTP Bearer header on
+ * the proxy port, so it is for deployments where that port is on a trusted
+ * network.
+ */
+export function mcpDirectFromEnv(env: NodeJS.ProcessEnv = process.env): boolean {
+  const v = env[MCP_DIRECT_ENV];
+  return v === "1" || v === "true";
+}
 
 /**
  * Body cap. Same as the other agent self-service endpoint (POST /connect-links):

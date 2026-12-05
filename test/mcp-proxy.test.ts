@@ -4,6 +4,9 @@
  *   client --CONNECT onegate.internal:443--> GatewayProxy --POST /mcp (served locally)
  *   client --POST http://gateway:<proxy port>/mcp, Authorization: Bearer og_...
  *
+ * The direct entry point is opt-in (ONEGATE_MCP_DIRECT); this suite enables
+ * it, and the last block checks a default proxy answers it 501 like main.
+ *
  * Covers both entry points, agent authentication, the self-mint limits shared
  * with POST /connect-links, agent scoping of approvals, and that nothing is
  * ever forwarded upstream.
@@ -40,7 +43,7 @@ beforeAll(async () => {
       });
       store.setCredential("vendor", "main", { apiKey: "real-vendor-key" });
     },
-    proxy: () => ({ publicBaseUrl: "https://gw.test", version: "1.2.3" }),
+    proxy: () => ({ publicBaseUrl: "https://gw.test", version: "1.2.3", mcpDirect: true }),
   });
   ({ agent, token } = h.store.createAgent("mcp-bot", { defaultPolicy: "deny-unmatched" }));
   ({ agent: otherAgent, token: otherToken } = h.store.createAgent("other-bot"));
@@ -307,5 +310,55 @@ describe("request_connect_link", () => {
     expect(refused).not.toBeNull();
     expect(["too_many_outstanding_links", "rate_limited"]).toContain(refused.error);
     expect(h.store.countOutstandingSelfMintedLinks(a.id)).toBeLessThanOrEqual(5);
+  });
+});
+
+describe("direct endpoint is off by default", () => {
+  let off: Harness;
+  beforeAll(async () => {
+    off = await startHarness();
+  });
+  afterAll(async () => {
+    await off.close();
+  });
+
+  it("answers a plain POST /mcp with the usual 501, no JSON-RPC and no audit row", async () => {
+    const { token: t } = off.store.createAgent("off-bot");
+    const res = await new Promise<{ status: number; body: string }>((resolve, reject) => {
+      const req = http.request(
+        {
+          host: "127.0.0.1",
+          port: off.proxyPort,
+          method: "POST",
+          path: "/mcp",
+          headers: { ...MCP_HEADERS, authorization: `Bearer ${t}` },
+          agent: false,
+        },
+        (r) => {
+          let raw = "";
+          r.on("data", (c) => (raw += c));
+          r.on("end", () => resolve({ status: r.statusCode ?? 0, body: raw }));
+        },
+      );
+      req.on("error", reject);
+      req.end(rpc("ping"));
+    });
+    expect(res.status).toBe(501);
+    expect(JSON.parse(res.body)).toEqual({ error: "OneGate only proxies HTTPS (CONNECT)" });
+    expect(off.store.listAudit({})).toHaveLength(0);
+  });
+
+  it("keeps the in-tunnel endpoint on", async () => {
+    const { token: t } = off.store.createAgent("tunnel-bot");
+    const r = await viaProxy(off, {
+      host: "onegate.internal",
+      token: t,
+      method: "POST",
+      path: "/mcp",
+      body: rpc("ping"),
+      headers: MCP_HEADERS,
+    });
+    expect(r.status).toBe(200);
+    expect(r.json).toMatchObject({ result: {} });
   });
 });

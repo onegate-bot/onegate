@@ -129,6 +129,14 @@ export interface ProxyOptions {
   agentRelaysOwnerLinks?: boolean;
   /** Version reported as MCP serverInfo.version. Defaults to "dev". */
   version?: string;
+  /**
+   * Serve the MCP endpoint directly on the proxy listener (plain-HTTP
+   * `POST /mcp` with a Bearer og_ token). Off by default; `onegate start`
+   * sets it from ONEGATE_MCP_DIRECT. When off, such a request gets the same
+   * 501 as any other plain request. The in-tunnel
+   * https://onegate.internal/mcp endpoint is always on.
+   */
+  mcpDirect?: boolean;
 }
 
 const HOP_BY_HOP = new Set([
@@ -423,10 +431,10 @@ export class GatewayProxy {
     opts.registry.setInstanceOriginLookup((host) => opts.store.instanceOriginClaimFor(host));
     this.upstreamAgent = new https.Agent({ keepAlive: true, ...opts.upstreamTls });
     this.server = http.createServer((req, res) => {
-      // One plain-HTTP route: the MCP endpoint for clients that cannot be
-      // pointed through the proxy (see src/mcp.ts). Origin-form only, so an
+      // One opt-in plain-HTTP route: the MCP endpoint for clients that cannot
+      // be pointed through the proxy (see src/mcp.ts). Origin-form only, so an
       // absolute-form proxy request (`GET http://host/mcp`) is still refused.
-      if ((req.url ?? "").split("?")[0] === MCP_PATH) {
+      if (this.opts.mcpDirect === true && (req.url ?? "").split("?")[0] === MCP_PATH) {
         this.onDirectMcp(req, res);
         return;
       }

@@ -61,12 +61,16 @@ The placeholder is replaced with the real credential at the gateway. New agents 
 
 OneGate is also an MCP server for the agents behind it, with the same `og_` token. Tools: `discover_integrations` (what this agent can reach and how), `check_access` (would this host, method and path be allowed, denied or held for approval), `request_connect_link` (a connect link for the owner) and `check_approval_status` (a held call's status). None of them can approve, grant or change anything.
 
+Clients that go through `HTTPS_PROXY` and trust the root CA use `https://onegate.internal/mcp`, with no extra header. It is always on.
+
+For clients that cannot use a proxy, the gateway can also serve `http://gateway-host:8443/mcp` with the token as a Bearer header. This is **off by default**. Enable it with `ONEGATE_MCP_DIRECT=1`, and only when the proxy port is on a trusted network, because the token then travels as plain HTTP:
+
 ```sh
 claude mcp add --transport http onegate http://gateway-host:8443/mcp \
   --header "Authorization: Bearer og_xxxxxxxx"
 ```
 
-Clients that go through `HTTPS_PROXY` and trust the root CA can use `https://onegate.internal/mcp` instead, with no extra header. Details, other clients and protocol notes: [docs/MCP.md](docs/MCP.md).
+Details, other clients and protocol notes: [docs/MCP.md](docs/MCP.md).
 
 ## Integrations
 
@@ -100,7 +104,7 @@ onegate agent add <name>     register an agent (--policy, --project)
 onegate agent list           list agents
 ```
 
-Environment: `ONEGATE_DATA` (default `~/.onegate`), `ONEGATE_PROXY_PORT` (8443), `ONEGATE_ADMIN_PORT` (8080), `ONEGATE_BIND`, `ONEGATE_COMMUNITY_DIR`, `ONEGATE_PUBLIC_URL` (the URL owners reach the admin listener on; approve, connect and renew links are built on it; defaults to the admin listener's own address, which only works locally), `ONEGATE_AGENT_RELAYS_OWNER_LINKS` (off by default: approve and renew links go only to the owner's notify webhook, never to the agent; `1` lets a bot relay them, and decisions then need the owner PIN). See [docs/DEPLOY.md](docs/DEPLOY.md#environment-variables).
+Environment: `ONEGATE_DATA` (default `~/.onegate`), `ONEGATE_PROXY_PORT` (8443), `ONEGATE_ADMIN_PORT` (8080), `ONEGATE_BIND`, `ONEGATE_COMMUNITY_DIR`, `ONEGATE_PUBLIC_URL` (the URL owners reach the admin listener on; approve, connect and renew links are built on it; defaults to the admin listener's own address, which only works locally), `ONEGATE_MCP_DIRECT` (off by default; `1` serves the MCP endpoint as plain HTTP on the proxy port, see [docs/MCP.md](docs/MCP.md)), `ONEGATE_AGENT_RELAYS_OWNER_LINKS` (off by default: approve and renew links go only to the owner's notify webhook, never to the agent; `1` lets a bot relay them, and decisions then need the owner PIN). See [docs/DEPLOY.md](docs/DEPLOY.md#environment-variables).
 
 ## Development
 

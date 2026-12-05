@@ -341,6 +341,8 @@ describe("cli local: start boots the gateway and shuts down cleanly", () => {
     expect(started.out).toContain("links:  http://127.0.0.1:0");
     expect(started.err).toContain("ONEGATE_PUBLIC_URL is not set");
     expect(started.err).toContain("will only work locally");
+    // The direct MCP endpoint is opt-in: no startup line without ONEGATE_MCP_DIRECT.
+    expect(started.out).not.toContain("mcp:");
 
     // Drive the shutdown handler `start` registered. It calls process.exit(0),
     // which the exit spy converts into the __exit__ sentinel.
@@ -357,6 +359,22 @@ describe("cli local: start boots the gateway and shuts down cleanly", () => {
     exitCode = null;
     await expect(shutdown()).resolves.toBeUndefined();
     expect(exitCode).toBeNull();
+  });
+
+  it("prints one mcp: startup line when ONEGATE_MCP_DIRECT is on", async () => {
+    process.env.ONEGATE_MCP_DIRECT = "1";
+    try {
+      const started = await run("start");
+      expect(started.exit).toBeNull();
+      expect(started.out.match(/ mcp: /g)).toHaveLength(1);
+      expect(started.out).toMatch(/mcp:\s+http:\/\/127\.0\.0\.1:0\/mcp/);
+      const handlers = process.listeners("SIGINT") as Array<() => Promise<void>>;
+      exitCode = null;
+      await expect(handlers[handlers.length - 1]()).rejects.toThrow("__exit__");
+      expect(exitCode).toBe(0);
+    } finally {
+      delete process.env.ONEGATE_MCP_DIRECT;
+    }
   });
 });
 

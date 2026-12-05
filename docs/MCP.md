@@ -17,11 +17,37 @@ No tool approves, grants, or changes rules, connections or credentials. Approval
 
 ## Pointing an MCP client at OneGate
 
-There are two equivalent endpoints. Pick the one your MCP client supports.
+There are two endpoints with the same tools. The one inside the proxy tunnel is always on. The direct one is opt-in and **off by default**.
 
-### Direct: `http://<gateway>:8443/mcp` (most clients)
+### Through the proxy: `https://onegate.internal/mcp` (always on)
 
-Most MCP clients take a URL and headers but do not send their own traffic through an HTTPS proxy. For them, OneGate answers `/mcp` as a plain request on the proxy port, authenticated with the agent token as a Bearer token:
+A client that honors `HTTPS_PROXY` and trusts the OneGate root CA can use the same sentinel host as the discovery endpoint. The proxy authenticates the tunnel, so no extra header is needed:
+
+```sh
+export HTTPS_PROXY=http://agent:$ONEGATE_AGENT_TOKEN@gateway-host:8443
+export NODE_EXTRA_CA_CERTS=/path/to/rootCA.pem
+export NODE_USE_ENV_PROXY=1      # Node 24+: make fetch honor HTTPS_PROXY
+# MCP server URL: https://onegate.internal/mcp
+```
+
+Quick check with curl:
+
+```sh
+curl -x "http://agent:$ONEGATE_AGENT_TOKEN@gateway-host:8443" --cacert rootCA.pem \
+  https://onegate.internal/mcp \
+  -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+```
+
+### Direct: `http://<gateway>:8443/mcp` (opt-in, `ONEGATE_MCP_DIRECT=1`)
+
+Many MCP clients take a URL and headers but do not send their own traffic through an HTTPS proxy. For them, OneGate can answer `/mcp` as a plain HTTP request on the proxy port, authenticated with the agent token as a Bearer token. Enable it on the gateway:
+
+```sh
+ONEGATE_MCP_DIRECT=1 onegate start    # only "1" or "true" enable it
+```
+
+`onegate start` then prints an `mcp:` line with the URL. While it is off (the default), a plain `POST /mcp` on the proxy port gets the same `501` as any other plain request, with no JSON-RPC and no audit row.
 
 ```sh
 # Claude Code
@@ -43,27 +69,7 @@ claude mcp add --transport http onegate http://gateway-host:8443/mcp \
 
 `Basic` with the token as the password (the same form as `HTTPS_PROXY=http://agent:<token>@...`) is accepted too. A missing or unknown token gets `401` with a JSON-RPC error body and an `auth_failed` audit row.
 
-This is plain HTTP on the proxy port, so the token crosses the network exactly as the `Proxy-Authorization` header already does for every proxied call. Keep the proxy port on a private network (see [SECURITY.md](SECURITY.md#network-posture)), or front it with TLS.
-
-### Through the proxy: `https://onegate.internal/mcp`
-
-A client that honors `HTTPS_PROXY` and trusts the OneGate root CA can use the same sentinel host as the discovery endpoint. The proxy authenticates the tunnel, so no extra header is needed:
-
-```sh
-export HTTPS_PROXY=http://agent:$ONEGATE_AGENT_TOKEN@gateway-host:8443
-export NODE_EXTRA_CA_CERTS=/path/to/rootCA.pem
-export NODE_USE_ENV_PROXY=1      # Node 24+: make fetch honor HTTPS_PROXY
-# MCP server URL: https://onegate.internal/mcp
-```
-
-Quick check with curl:
-
-```sh
-curl -x "http://agent:$ONEGATE_AGENT_TOKEN@gateway-host:8443" --cacert rootCA.pem \
-  https://onegate.internal/mcp \
-  -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' \
-  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
-```
+**Trade-off.** This is plain HTTP: the agent's `og_` token travels as a Bearer header in clear on the proxy port. That is the same exposure `Proxy-Authorization` already has for proxied calls, but it adds a second listener-level route that accepts the token. Enable it only when the proxy port is on a trusted network (see [SECURITY.md](SECURITY.md#network-posture)), or put TLS in front of it. Otherwise use the tunnel endpoint above.
 
 ## Protocol notes
 

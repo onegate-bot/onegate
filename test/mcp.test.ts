@@ -16,6 +16,7 @@ import {
   MCP_PROTOCOL_VERSIONS,
   handleMcpHttp,
   handleMessage,
+  mcpDirectFromEnv,
   readMcpBody,
   serveMcp,
   type McpDeps,
@@ -354,5 +355,16 @@ describe("readMcpBody / serveMcp", () => {
     sent.status = -1;
     await serveMcp(deps, agent, "h", fakeReq("GET", {}, []), sent as unknown as http.ServerResponse);
     expect(sent.destroyed).toBe(true);
+  });
+});
+
+describe("mcpDirectFromEnv", () => {
+  it("is on only for exactly 1 or true", () => {
+    expect(mcpDirectFromEnv({})).toBe(false);
+    expect(mcpDirectFromEnv({ ONEGATE_MCP_DIRECT: "1" })).toBe(true);
+    expect(mcpDirectFromEnv({ ONEGATE_MCP_DIRECT: "true" })).toBe(true);
+    for (const v of ["0", "false", "yes", "TRUE", " 1", ""]) {
+      expect(mcpDirectFromEnv({ ONEGATE_MCP_DIRECT: v })).toBe(false);
+    }
   });
 });
