@@ -49,6 +49,17 @@ A connect link (`/connect/<integration>/<token>`) is a single-use bearer capabil
 - **Self-mint is bounded.** At most 10 self-mints per agent per rolling hour (in memory, per node) and at most 5 unused, unexpired self-minted links outstanding per agent (persisted). Either limit answers `429` with `Retry-After`. Owner-minted links are recorded as `minted_by = 'owner'` and do not count toward the cap.
 - **Vendor error bodies stay server-side.** When a vendor token endpoint fails (OAuth refresh/exchange, GCP, Docker Hub, GitHub App), the agent's `502 onegate_inject_failed` carries only what failed, the HTTP status and a standard OAuth error code. The vendor's response text (first 300 chars) goes to the server log only; the owner sees it on the connect wizard's result page for their own consent exchange.
 
+## Agent MCP endpoint
+
+OneGate's MCP server ([MCP.md](MCP.md)) is a second way into the agent self-service described above, not a new capability:
+
+- **Same identity, same scope.** It authenticates with the agent's `og_` token (the tunnel's proxy auth, or `Authorization` on the proxy port) and every tool acts for that agent only. No argument names an agent.
+- **Nothing that decides or grants.** The tools discover, check, mint a connect link through the existing self-mint path (same 10/hour and 5-outstanding limits, same wizard-scoped grant) and read the agent's own approvals. None approves a held call, renews a lease, or creates or edits rules, connections or credentials. Approval links are never returned.
+- **`check_access` is read-only.** It evaluates policy as the proxy would, but writes no decision audit row, holds no approval, mints no link and notifies no owner, so an agent cannot use it to spam its owner.
+- **Bounded and opaque on failure.** Bodies are capped at 64 KiB and batches at 16 messages. Internal errors answer a generic JSON-RPC `-32603`; the detail stays in the gateway log. A request with an `Origin` header (a browser) is refused.
+- **Audited without arguments.** Each tool call is an `mcp_tool` audit row with the tool name; hosts, paths and other arguments are not stored. A bad token on the direct endpoint is an `auth_failed` row.
+- **Plain HTTP on the proxy port.** The direct endpoint carries the token in clear on the proxy port, as `Proxy-Authorization` already does for every proxied call. The proxy port must stay reachable by agents only.
+
 ## Trust and the root CA
 
 At install time you mint a root CA and explicitly trust it on each agent machine. That trust is exactly what lets the gateway terminate TLS for integration hosts. Understand the consequences:

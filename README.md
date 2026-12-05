@@ -57,6 +57,17 @@ curl https://api.github.com/user -H "Authorization: Bearer placeholder"
 
 The placeholder is replaced with the real credential at the gateway. New agents default to `deny-unmatched`, so add an allow rule (UI or API) before traffic flows.
 
+### Pointing an agent's MCP client at OneGate
+
+OneGate is also an MCP server for the agents behind it, with the same `og_` token. Tools: `discover_integrations` (what this agent can reach and how), `check_access` (would this host, method and path be allowed, denied or held for approval), `request_connect_link` (a connect link for the owner) and `check_approval_status` (a held call's status). None of them can approve, grant or change anything.
+
+```sh
+claude mcp add --transport http onegate http://gateway-host:8443/mcp \
+  --header "Authorization: Bearer og_xxxxxxxx"
+```
+
+Clients that go through `HTTPS_PROXY` and trust the root CA can use `https://onegate.internal/mcp` instead, with no extra header. Details, other clients and protocol notes: [docs/MCP.md](docs/MCP.md).
+
 ## Integrations
 
 Built in (50): **GitHub** (PAT) and **GitHub App** (installation tokens), **Google** (Gmail, Calendar, Drive through one OAuth connection), **YouTube**, **GCP** (service accounts for Cloud APIs), **AWS** (experimental gateway-side SigV4), **Microsoft 365** (Outlook mail and calendar, OneDrive, OneNote through one OAuth connection), **Slack**, **OpenAI**, **Anthropic**, **Gemini**, **OpenRouter**, **TypeSafe (Jev)**, **Jira / Atlassian**, **Confluence**, **Notion**, **Linear**, **Asana**, **Airtable**, **Stripe**, **Salesforce**, **HubSpot**, **Attio**, **SendGrid**, **Resend**, **Brave Search**, **Tavily**, **Telegram Bot**, **Discord**, **Zoom**, **Hugging Face**, **ElevenLabs**, **GitLab**, **Sentry**, **Datadog**, **PostHog**, **Dropbox**, **Cloudflare**, **Fly.io**, **Hetzner Cloud**, **Vercel**, **Supabase**, **Todoist**, **Trello**, **monday.com**, **Make**, **LinkedIn**, **MongoDB Atlas**, **Docker Hub** and **JFrog Artifactory**. Full catalog with credential types, hosts and suggested policies in [docs/INTEGRATIONS.md](docs/INTEGRATIONS.md).
@@ -75,6 +86,7 @@ Served by the admin server (default port 8080): dashboard, agents (one-time toke
 - [Deployment](docs/DEPLOY.md). Docker, compose, cloud VMs, backups.
 - [OneGate cluster](docs/CLUSTER.md). Several gateways sharing one configuration, active/active.
 - [Integrations guide](docs/INTEGRATIONS.md). Build and ship a community integration.
+- [MCP server](docs/MCP.md). Point an agent's MCP client at OneGate.
 - [Security model](docs/SECURITY.md). Threat model and operational guidance.
 
 ## CLI

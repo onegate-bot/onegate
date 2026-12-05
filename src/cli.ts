@@ -110,6 +110,7 @@ async function cmdStart(): Promise<void> {
     store,
     registry,
     publicBaseUrl: publicBase.url,
+    version: version(),
     log: (l) => console.error(`[proxy] ${l}`),
   });
   await proxy.listen(proxyPort, bindHost);

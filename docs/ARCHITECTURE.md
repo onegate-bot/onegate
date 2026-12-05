@@ -33,6 +33,7 @@ OneGate is a single Node.js process with two listeners and one SQLite database
 | `src/ca.ts` | Root CA generation at init, leaf certificate minting per host (cached memory + disk, re-minted near expiry) |
 | `src/proxy/server.ts` | CONNECT handling, proxy auth, TLS termination, request bridging |
 | `src/policy.ts` | Rule evaluation (glob matching, deny-over-allow) |
+| `src/discovery.ts`, `src/mcp.ts`, `src/mcp-tools.ts` | Agent self-service: discovery payload, approval status, and the MCP server (transport and tools) |
 | `src/store/db.ts` | SQLite store: agents, projects, credentials, rules, audit, settings |
 | `src/integrations/` | Integration registry, GitHub and Google built-ins, community loader |
 | `src/admin/api.ts` | REST API, OAuth connect flow, static UI hosting |
@@ -59,6 +60,15 @@ The agent makes a normal `CONNECT onegate.internal:443` through the proxy with i
 `GET /approvals/<id>` on the same host returns the status of one of the calling agent's own held calls (`pending`, `approved`, `rejected`, `expired`, plus `used`), so a bot can wait for its owner's decision. It never carries the decision token, and another agent's approval reads as `404`. The `onegate_approval_pending` 403 points at it as `approval_status_url`.
 
 The JSON response lists every integration the agent has at least one account for, and for each: a coarse `access` hint (`allowed` or `denied`, from the policy engine at path `/`), the account(s) (named app connections granted to the agent, or the legacy shared credential), each account's non-secret `summary` (built by the integration's optional `accountSummary(cred)`, e.g. Jira's `siteUrl` and `apiBaseUrl`), and `defaultAccountId`. A sole account auto-defaults. LLM-vendor integrations fall away naturally (they expose no app accounts). The payload is strictly non-secret: only ids, names, and summary facts, never credential values.
+
+## Agent MCP endpoint
+
+The same self-service is offered as an MCP server (`src/mcp.ts` transport, `src/mcp-tools.ts` tools; setup in [MCP.md](MCP.md)). It is a hand-written Streamable HTTP + JSON-RPC 2.0 server, stateless, answering every `POST` with JSON. Two entry points share one handler:
+
+- `POST https://onegate.internal/mcp` inside the discovery tunnel. The proxy already authenticated the CONNECT, exactly as for `GET /`.
+- `POST http://<gateway>:<proxy port>/mcp` as a plain origin-form request to the proxy listener, with the `og_` token in `Authorization` (Bearer, or Basic with the token as password). This is the one plain-HTTP route the proxy listener serves; every other non-CONNECT request still gets `501`, including absolute-form `GET http://.../mcp`.
+
+The four tools reuse existing paths rather than adding logic of their own: `discover_integrations` is `buildDiscovery`; `check_access` replays the proxy's decision sequence (host to integration resolution, phase-1 `evaluate`, read-only connection resolution, phase-2 re-evaluation, credential presence, passthrough host-deny) with no side effects; `request_connect_link` calls the proxy's single self-mint function that also backs `POST /connect-links`, so the two share the per-agent rate limit and outstanding cap; `check_approval_status` is the same `approvalStatusFor` read as `GET /approvals/<id>`. Every tool is scoped to the authenticated agent. Unlike the discovery reads, each `tools/call` writes one `mcp_tool` audit row (tool name only, never arguments).
 
 ## Policy engine
 

@@ -27,7 +27,9 @@ import type { Agent, Approval, Connection, LlmStrategy, OwnerNotification, Rule 
 import { connectFlowKind, type Integration, type Registry } from "../integrations/types.js";
 import { onSelectionError, selectConnection } from "../llm/strategy.js";
 import { createUsageScanner, extractRequestModel, type TokenUsage } from "../llm/usage.js";
-import { DISCOVERY_HOST, buildDiscovery } from "../discovery.js";
+import { DISCOVERY_HOST, approvalStatusFor, buildDiscovery, pickIntegrationCandidate } from "../discovery.js";
+import { MCP_PATH, serveMcp, unauthorizedResponse, writeMcpResponse, type McpDeps } from "../mcp.js";
+import type { SelfMintOutcome } from "../mcp-tools.js";
 import { publicBaseUrlFromEnv } from "../util/public-url.js";
 import { agentRelaysOwnerLinksFromEnv } from "../util/owner-links.js";
 
@@ -125,6 +127,8 @@ export interface ProxyOptions {
    * approves its own held call or renews its own lease.
    */
   agentRelaysOwnerLinks?: boolean;
+  /** Version reported as MCP serverInfo.version. Defaults to "dev". */
+  version?: string;
 }
 
 const HOP_BY_HOP = new Set([
@@ -419,6 +423,13 @@ export class GatewayProxy {
     opts.registry.setInstanceOriginLookup((host) => opts.store.instanceOriginClaimFor(host));
     this.upstreamAgent = new https.Agent({ keepAlive: true, ...opts.upstreamTls });
     this.server = http.createServer((req, res) => {
+      // One plain-HTTP route: the MCP endpoint for clients that cannot be
+      // pointed through the proxy (see src/mcp.ts). Origin-form only, so an
+      // absolute-form proxy request (`GET http://host/mcp`) is still refused.
+      if ((req.url ?? "").split("?")[0] === MCP_PATH) {
+        this.onDirectMcp(req, res);
+        return;
+      }
       // Plain (non-CONNECT) proxy requests are not supported: the gateway
       // only mediates HTTPS traffic.
       res.writeHead(501, { "content-type": "application/json" });
@@ -461,6 +472,42 @@ export class GatewayProxy {
       // still be delayed by edge-case socket states.
       resolve();
     });
+  }
+
+  /** Dependencies of the MCP endpoint, bound to this proxy. */
+  private mcpDeps(): McpDeps {
+    return {
+      store: this.opts.store,
+      registry: this.opts.registry,
+      mintConnectLink: (agent, input) => this.selfMintConnectLink(agent, input),
+      log: this.log,
+      serverVersion: this.opts.version ?? "dev",
+    };
+  }
+
+  /**
+   * The MCP endpoint addressed directly on the proxy listener. Authenticated
+   * with the agent's og_ token in `Authorization` (Bearer, or Basic with the
+   * token as password, as in Proxy-Authorization). A missing or unknown token
+   * gets a 401 with a JSON-RPC error body and an `auth_failed` audit row.
+   */
+  private onDirectMcp(req: http.IncomingMessage, res: http.ServerResponse): void {
+    const token = parseProxyAuth(singleHeader(req.headers.authorization) ?? undefined);
+    const agent = token ? this.opts.store.getAgentByToken(token) : null;
+    if (!agent) {
+      this.opts.store.audit({
+        host: DISCOVERY_HOST,
+        method: req.method ?? null,
+        path: MCP_PATH,
+        decision: "auth_failed",
+        status: 401,
+      });
+      writeMcpResponse(res, unauthorizedResponse());
+      // The body (if any) is not read: close once the 401 is flushed.
+      res.on("finish", () => req.destroy());
+      return;
+    }
+    void serveMcp(this.mcpDeps(), agent, DISCOVERY_HOST, req, res);
   }
 
   private onConnect(req: http.IncomingMessage, socket: Duplex, head: Buffer): void {
@@ -528,8 +575,7 @@ export class GatewayProxy {
    * host claim, and a connected credential then breaks ties among equals.
    */
   private pickCandidate(candidates: Integration[]): Integration | null {
-    if (candidates.length <= 1) return candidates[0] ?? null;
-    return candidates.find((i) => this.opts.store.getCredential(i.id)) ?? candidates[0];
+    return pickIntegrationCandidate(this.opts.store, candidates);
   }
 
   /**
@@ -743,6 +789,7 @@ export class GatewayProxy {
    *    without the operator having to mint it.
    *  - GET  /approvals/:id -> status of one of the agent's own held calls
    *    (pending/approved/rejected/expired). Never carries the decision token.
+   *  - POST /mcp           -> the same self-service as MCP tools (src/mcp.ts).
    */
   private handleDiscovery(
     req: http.IncomingMessage,
@@ -769,28 +816,20 @@ export class GatewayProxy {
         res.end(JSON.stringify({ error: "method_not_allowed" }));
         return;
       }
-      const approval = this.opts.store.getApproval(statusMatch[1]);
+      const view = approvalStatusFor(this.opts.store, ctx.agent.id, statusMatch[1]);
       // Another agent's approval is reported exactly like a missing one.
-      if (!approval || approval.agentId !== ctx.agent.id) {
+      if (!view) {
         res.writeHead(404, { "content-type": "application/json" });
         res.end(JSON.stringify({ error: "unknown_approval" }));
         return;
       }
-      const expired = approval.status === "pending" && Date.parse(approval.expiresAt) <= Date.now();
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(
-        JSON.stringify({
-          id: approval.id,
-          status: expired ? "expired" : approval.status,
-          used: approval.usedAt !== null,
-          integrationId: approval.integrationId,
-          method: approval.method,
-          host: approval.host,
-          path: approval.path,
-          expiresAt: approval.expiresAt,
-          decidedAt: approval.decidedAt,
-        }),
-      );
+      res.end(JSON.stringify(view));
+      return;
+    }
+
+    if (path === MCP_PATH) {
+      void serveMcp(this.mcpDeps(), ctx.agent, ctx.host, req, res);
       return;
     }
 
@@ -886,14 +925,9 @@ export class GatewayProxy {
     });
   }
 
-  /** Parses, validates and answers a self-mint request body. May throw. */
+  /** Parses a self-mint request body and answers it. May throw. */
   private finishSelfMintConnectLink(chunks: Buffer[], res: http.ServerResponse, ctx: DiscoveryCtx): void {
-    let body: {
-      integrationId?: unknown;
-      scopes?: unknown;
-      connectionName?: unknown;
-      ttlDays?: unknown;
-    } = {};
+    let body: Record<string, unknown> = {};
     const raw = Buffer.concat(chunks).toString("utf8").trim();
     if (raw) {
       let parsed: unknown;
@@ -908,44 +942,53 @@ export class GatewayProxy {
         res.end(JSON.stringify({ error: "invalid_json" }));
         return;
       }
-      body = parsed as typeof body;
+      body = parsed as Record<string, unknown>;
     }
+    const outcome = this.selfMintConnectLink(ctx.agent, body);
+    res.writeHead(outcome.status, {
+      "content-type": "application/json",
+      ...(outcome.retryAfterSeconds ? { "retry-after": String(outcome.retryAfterSeconds) } : {}),
+    });
+    res.end(JSON.stringify(outcome.payload));
+  }
+
+  /**
+   * Validates a self-mint request and mints a connect link for `agent` (never
+   * an agent named in the input). The single self-mint path, shared by
+   * POST https://onegate.internal/connect-links and the MCP
+   * request_connect_link tool, so both are bound by the same limits. May throw.
+   */
+  private selfMintConnectLink(agent: Agent, body: Record<string, unknown>): SelfMintOutcome {
     const integrationId = body.integrationId;
     if (!integrationId || typeof integrationId !== "string") {
-      res.writeHead(400, { "content-type": "application/json" });
-      res.end(JSON.stringify({ error: "integrationId is required" }));
-      return;
+      return { status: 400, payload: { error: "integrationId is required" } };
     }
     const integration = this.opts.registry.get(integrationId);
     if (!integration || !connectFlowKind(integration)) {
-      res.writeHead(400, { "content-type": "application/json" });
-      res.end(JSON.stringify({ error: "integration_not_connectable" }));
-      return;
+      return { status: 400, payload: { error: "integration_not_connectable" } };
     }
     const ttlDays = parseOnboardingTtlDays(body.ttlDays);
     if (ttlDays === null) {
-      res.writeHead(400, { "content-type": "application/json" });
-      res.end(
-        JSON.stringify({
+      return {
+        status: 400,
+        payload: {
           error: "invalid_ttl_days",
           message: `ttlDays must be an integer from 1 to ${MAX_ONBOARDING_LINK_TTL_DAYS}.`,
-        }),
-      );
-      return;
+        },
+      };
     }
-    const limited = this.selfMintLimited(ctx.agent.id);
+    const limited = this.selfMintLimited(agent.id);
     if (limited) {
-      this.log(`connect-link self-mint ${ctx.agent.name} refused: ${limited.error}`);
-      res.writeHead(429, {
-        "content-type": "application/json",
-        "retry-after": String(limited.retryAfterSeconds),
-      });
-      res.end(JSON.stringify({ error: limited.error, message: limited.message }));
-      return;
+      this.log(`connect-link self-mint ${agent.name} refused: ${limited.error}`);
+      return {
+        status: 429,
+        payload: { error: limited.error, message: limited.message },
+        retryAfterSeconds: limited.retryAfterSeconds,
+      };
     }
     const link = this.opts.store.createOnboardingLink({
       mintedBy: "agent",
-      agentId: ctx.agent.id,
+      agentId: agent.id,
       integrationId: integration.id,
       scopes: Array.isArray(body.scopes) ? body.scopes.map(String) : undefined,
       connectionName:
@@ -955,15 +998,15 @@ export class GatewayProxy {
       ttlDays,
     });
     const base = this.publicBase();
-    this.log(`connect-link self-mint ${ctx.agent.name} -> ${integration.id}`);
-    res.writeHead(201, { "content-type": "application/json" });
-    res.end(
-      JSON.stringify({
+    this.log(`connect-link self-mint ${agent.name} -> ${integration.id}`);
+    return {
+      status: 201,
+      payload: {
         token: link.token,
         url: `${base}/connect/${integration.id}/${link.token}`,
         expiresAt: link.expiresAt,
-      }),
-    );
+      },
+    };
   }
 
   /** Base URL for owner-facing links. */
