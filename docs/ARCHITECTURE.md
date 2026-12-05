@@ -35,6 +35,7 @@ OneGate is a single Node.js process with two listeners and one SQLite database
 | `src/proxy/forward.ts` | Forwarding an already-allowed request: header filtering, bounded body buffering, credential injection, direct TLS to the vendor, `allow` audit row, response streaming |
 | `src/policy.ts` | Rule evaluation (glob matching, deny-over-allow) |
 | `src/discovery.ts`, `src/mcp.ts`, `src/mcp-tools.ts` | Agent self-service: discovery payload, approval status, and the MCP server (transport and tools) |
+| `src/mcp-gateway.ts`, `src/proxy/mcp-gateway.ts` | MCP gateway for remote MCP servers of integrations marked `mcp`: JSON-RPC classification, virtual policy paths, `tools/list` filtering (JSON and a hand-written SSE parser), header sanitizing (pure half); per-message policy, forwarding via `forwardUpstream`, audit (proxy half) |
 | `src/store/db.ts` | SQLite store: agents, projects, credentials, rules, audit, settings |
 | `src/integrations/` | Integration registry, GitHub and Google built-ins, community loader |
 | `src/admin/api.ts` | REST API, OAuth connect flow, static UI hosting |
@@ -70,6 +71,19 @@ The same self-service is offered as an MCP server (`src/mcp.ts` transport, `src/
 - `POST http://<gateway>:<proxy port>/mcp` as a plain origin-form request to the proxy listener, with the `og_` token in `Authorization` (Bearer, or Basic with the token as password). This one is **opt-in** (`ONEGATE_MCP_DIRECT=1` or `true`, threaded into the proxy as `mcpDirect`) and off by default, because it puts a plain-HTTP Bearer token on the proxy port. Enabled, it is the one plain-HTTP route the proxy listener serves. Every other non-CONNECT request still gets `501`, including absolute-form `GET http://.../mcp`. Disabled, `/mcp` gets that `501` too.
 
 The four tools reuse existing paths rather than adding logic of their own: `discover_integrations` is `buildDiscovery`; `check_access` replays the proxy's decision sequence (host to integration resolution, phase-1 `evaluate`, read-only connection resolution, phase-2 re-evaluation, credential presence, passthrough host-deny) with no side effects; `request_connect_link` calls the proxy's single self-mint function that also backs `POST /connect-links`, so the two share the per-agent rate limit and outstanding cap; `check_approval_status` is the same `approvalStatusFor` read as `GET /approvals/<id>`. Every tool is scoped to the authenticated agent. Unlike the discovery reads, each `tools/call` writes one `mcp_tool` audit row (tool name only, never arguments).
+
+## MCP gateway (remote MCP servers)
+
+An integration can declare `mcp: { endpoints: [{ host, path }] }` (with the same path-scoped claim in `hosts`). The `github` integration does, for `api.githubcopilot.com` `/mcp`, so GitHub's remote MCP server reuses the `github` credential, connections, connect links and rules. Setup and rule examples: [MCP.md](MCP.md#mcp-gateway).
+
+In `onInnerRequest`, after canonicalization and path-aware integration resolution, and only when the resolved integration has `mcp`:
+
+1. `mcpEndpointFor` classifies the path. Under an endpoint: the MCP gateway takes the request. On an endpoint host the integration claims only for MCP but outside every endpoint: `404 onegate_not_mcp_endpoint`, audited `deny`. Anything else (for GitHub: `api.github.com` and the other REST and git hosts) continues down the unchanged HTTP path.
+2. `serveMcpGateway` (POST): read the body with the usual buffering cap, parse and classify every JSON-RPC message (`planMcpBody`), resolve the app connection once (`resolveConnectionForRequest`, same errors as HTTP), then evaluate each non-plumbing message with `evaluateMcpVirtual()` (opt-in: only rules whose glob explicitly targets the namespace, such as `/tools/...`, grant; every deny applies; default deny regardless of the agent's default policy) at its virtual path (`/tools/<name>` for `tools/call`, `/<method>` otherwise), method `POST`, on the endpoint host, with the resolved connection id (phase 2 directly). Allow: queued for forwarding. `require_approval`: redeemed (bound to the virtual path and canonical-argument hash) or held via `pendingApprovalFor`. Deny / lapsed lease: owner notification and links as on the HTTP path, a local reply (tool result with `isError: true`, or JSON-RPC error `-32003`), and a `deny` audit row.
+3. Nothing left to forward: answer locally (`200` with the replies, or `202`). Otherwise check the credential (`respondNoCredential` on none), re-serialize the allowed messages, force `accept-encoding: identity`, and call `forwardUpstream` with three optional hooks it gained for this: `body` (send this buffer instead of reading `req`), `audit` (write the per-message `allow` rows with the upstream status instead of the default single row) and `respond` (take over the response).
+4. The `respond` hook strips `WWW-Authenticate`, `Set-Cookie` and hop-by-hop headers, turns `401` into `502`, refuses redirects off the endpoint, and, when the request had a `tools/list` or there are local replies to merge, rewrites the body: buffered JSON (16 MiB cap) or a streaming `SseRewriter` (16 MiB per event) that filters `tools/list` results by the same policy and prepends OneGate's replies as SSE events. Otherwise the response streams through untouched.
+
+GET answers `405` (no server-to-client stream through the gateway); DELETE is forwarded. The direct `/mcp` listener route stays OneGate's own server.
 
 ## Policy engine
 

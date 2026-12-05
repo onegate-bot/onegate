@@ -119,8 +119,8 @@ Every built-in integration, what it stores, which hosts it owns, and a least-pri
 ### github
 
 - **Credential:** personal access token (classic or fine-grained). Injected as `Bearer` on the API hosts, as `Basic x-access-token:<pat>` for git smart HTTP.
-- **Hosts:** `api.github.com`, `uploads.github.com`, `github.com`, `codeload.github.com`.
-- **Suggested policy:** `/repos/**` and `/user` on api.github.com, plus the specific repo paths on github.com if the agent does git over HTTPS.
+- **Hosts:** `api.github.com`, `uploads.github.com`, `github.com`, `codeload.github.com`, and the `/mcp` prefix of `api.githubcopilot.com` (GitHub's remote MCP server, served through the MCP gateway with the same PAT; see [MCP.md](MCP.md#mcp-gateway)). Other paths on `api.githubcopilot.com` are refused.
+- **Suggested policy:** `/repos/**` and `/user` on api.github.com, plus the specific repo paths on github.com if the agent does git over HTTPS. For MCP, tools are opt-in: only explicit tool rules such as `api.githubcopilot.com/tools/get_*` (method `POST`) grant them; `/**` does not.
 - **Limitations:** none notable. GraphQL (`/graphql`) is one path, scope the token instead.
 
 ### google

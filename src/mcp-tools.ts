@@ -22,6 +22,8 @@ import type { Store } from "./store/db.js";
 import type { Integration, Registry } from "./integrations/types.js";
 import type { Agent, Connection } from "./types.js";
 import { canonicalizeRequestTarget, evaluate, passthroughDenyRule, type PolicyResult } from "./policy.js";
+import { evaluateMcpVirtual } from "./mcp-gateway.js";
+import { mcpEndpointFor } from "./proxy/mcp-gateway.js";
 import { DISCOVERY_HOST, approvalStatusFor, buildDiscovery, pickIntegrationCandidate } from "./discovery.js";
 
 /** Result of the proxy's self-mint path, as handed to request_connect_link. */
@@ -222,7 +224,11 @@ export function checkAccess(
   }
 
   const withIntegration = { ...base, path, interception: "terminated", integrationId: integration.id };
-  let verdict = evaluate(agent, rules, { integrationId: integration.id, method, path, host });
+  // A path outside the MCP endpoint on an MCP-only host (e.g.
+  // api.githubcopilot.com /tools/<name>) is answered as the MCP gateway's
+  // virtual path: opt-in, explicit rules only (see evaluateMcpVirtual).
+  const evaluator = integration.mcp && mcpEndpointFor(integration, host, path)?.kind === "outside" ? evaluateMcpVirtual : evaluate;
+  let verdict = evaluator(agent, rules, { integrationId: integration.id, method, path, host });
   let resolved: { connection: Connection | null } | null = null;
   const refusal = (r: { error: string; message: string }): Record<string, unknown> => ({
     ...withIntegration,
@@ -237,7 +243,7 @@ export function checkAccess(
     const r = resolveConnectionReadOnly(store, agent, integration, host, connection);
     if ("error" in r) return refusal(r);
     resolved = r;
-    verdict = evaluate(agent, rules, {
+    verdict = evaluator(agent, rules, {
       integrationId: integration.id,
       method,
       path,
@@ -258,7 +264,7 @@ export function checkAccess(
       if ("error" in r) return refusal(r);
       resolved = r;
       if (verdict.needsConnection) {
-        const final = evaluate(agent, rules, {
+        const final = evaluator(agent, rules, {
           integrationId: integration.id,
           method,
           path,
