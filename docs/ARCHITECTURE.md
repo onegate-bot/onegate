@@ -32,6 +32,7 @@ OneGate is a single Node.js process with two listeners and one SQLite database
 |---|---|
 | `src/ca.ts` | Root CA generation at init, leaf certificate minting per host (cached memory + disk, re-minted near expiry) |
 | `src/proxy/server.ts` | CONNECT handling, proxy auth, TLS termination, request bridging |
+| `src/proxy/forward.ts` | Forwarding an already-allowed request: header filtering, bounded body buffering, credential injection, direct TLS to the vendor, `allow` audit row, response streaming |
 | `src/policy.ts` | Rule evaluation (glob matching, deny-over-allow) |
 | `src/store/db.ts` | SQLite store: agents, projects, credentials, rules, audit, settings |
 | `src/integrations/` | Integration registry, GitHub and Google built-ins, community loader |
