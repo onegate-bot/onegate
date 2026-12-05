@@ -308,4 +308,40 @@ describe("evaluateMcpVirtual (opt-in MCP policy)", () => {
     const lapsed = rule("/tools/**", "allow", { expiresAt: new Date(Date.now() - 1000).toISOString() });
     expect(evaluateMcpVirtual(agent, [lapsed], req("/tools/get_me"))).toMatchObject({ effect: "deny", lapsed: true, lapsedRuleId: lapsed.id });
   });
+
+  it("refuses wildcard-prefixed globs and enforces case-asymmetric allow/deny", () => {
+    const trickyGlobs = [
+      "**/tools/**",
+      "/**/tools/**",
+      "/*/tools/**",
+      "/tools*",
+      "/tools",
+      "/TOOLS/**",
+      "*.githubcopilot.com/**",
+      "**.githubcopilot.com/**",
+      "api.githubcopilot.com/*",
+      "api.githubcopilot.com/**/tools/**",
+    ];
+    for (const g of trickyGlobs) {
+      expect(isExplicitMcpRule({ pathGlob: g }, "/tools/")).toBe(false);
+      expect(evaluateMcpVirtual(agent, [rule(g, "allow")], req("/tools/get_me")).effect).toBe("deny");
+    }
+    // Allow is case-sensitive: /tools/GET_* does not grant /tools/get_me.
+    expect(evaluateMcpVirtual(agent, [rule("/tools/GET_*", "allow")], req("/tools/get_me")).effect).toBe("deny");
+    // Deny is case-insensitive (fail-closed): /TOOLS/GET_* still blocks /tools/get_me.
+    expect(
+      evaluateMcpVirtual(agent, [rule("/tools/get_*", "allow"), rule("/TOOLS/GET_ME", "deny")], req("/tools/get_me")),
+    ).toMatchObject({ effect: "deny" });
+  });
+
+  it("rejects percent-encoded, traversal, and delimiter characters in tool and method names", () => {
+    for (const badTool of ["get%5fme", "%2e%2e", "get_me/../merge_pull_request", "get_me\\x", "get_me;x", "get_me?x=1", "get_me#x"]) {
+      const item = classifyMessage({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: badTool } });
+      expect(item).toMatchObject({ kind: "invalid", reply: { error: { code: -32602 } } });
+    }
+    for (const badMethod of ["tools/%63all", "tools/../resources/read", "tools/call;x", "tools\\call"]) {
+      const item = classifyMessage({ jsonrpc: "2.0", id: 1, method: badMethod });
+      expect(item).toMatchObject({ kind: "invalid", reply: { error: { code: -32600 } } });
+    }
+  });
 });

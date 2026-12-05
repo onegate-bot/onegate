@@ -470,6 +470,23 @@ describe("MCP gateway: request validation", () => {
     const reply = await post(raw, { raw: true });
     expect(reply.json.result.content[0].text).toBe("called get_me");
     expect(h.seen[0]!.body).toBe(JSON.stringify(JSON.parse(raw)));
+
+    // Reverse duplicate key order: last key is denied tool -> blocked locally, nothing sent upstream.
+    h.seen.length = 0;
+    const rawDenied = `{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"get_me","name":"merge_pull_request"}}`;
+    const deniedReply = await post(rawDenied, { raw: true });
+    expect(deniedReply.json.result.isError).toBe(true);
+    expect(JSON.parse(deniedReply.json.result.content[0].text).error).toBe("onegate_policy_denied");
+    expect(h.seen).toHaveLength(0);
+  });
+
+  it("blocks path-traversal escapes out of /mcp on api.githubcopilot.com without leaking the PAT", async () => {
+    for (const p of ["/mcp/../chat/completions", "/mcp/%2e%2e/chat/completions", "/%6dcp/../.well-known/oauth-protected-resource/mcp/"]) {
+      const reply = await post(rpc("ping"), { path: p });
+      expect(reply.status).toBe(404);
+      expect(reply.json.error).toBe("onegate_not_mcp_endpoint");
+    }
+    expect(h.seen).toHaveLength(0);
   });
 });
 
