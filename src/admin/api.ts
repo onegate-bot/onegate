@@ -1532,7 +1532,7 @@ export function createAdminApp(opts: AdminApiOptions): express.Express {
 
   // ---- connections (multi-credential, LLM routing) ----
 
-  /** LLM vendor ids known to this registry (anthropic, openai, gemini, typesafe, ...). */
+  /** LLM vendor ids known to this registry (anthropic, openai, gemini, deepseek, typesafe, ...). */
   function llmVendors(): Set<string> {
     return new Set(
       registry
@@ -1544,8 +1544,8 @@ export function createAdminApp(opts: AdminApiOptions): express.Express {
 
   /**
    * Validates LLM connection secret material. anthropic accepts an apiKey OR a
-   * subscription authToken (optionally tagged with authMode). gemini and
-   * typesafe need an apiKey. openai accepts an apiKey OR an imported auth.json
+   * subscription authToken (optionally tagged with authMode). gemini, deepseek
+   * and typesafe need an apiKey. openai accepts an apiKey OR an imported auth.json
    * shape (accessToken with optional accountId). Unknown llm vendors (community)
    * just need some non-empty material. Returns an error string or null.
    */
@@ -1578,7 +1578,7 @@ export function createAdminApp(opts: AdminApiOptions): express.Express {
       if (d.authToken) return anthropicSecretMismatch("auth_token", d.authToken as string);
       return anthropicSecretMismatch("api_key", d.apiKey as string);
     }
-    if (vendor === "gemini" || vendor === "typesafe") {
+    if (vendor === "gemini" || vendor === "deepseek" || vendor === "typesafe") {
       if (!d.apiKey) return `${vendor} connections need "apiKey"`;
       return null;
     }

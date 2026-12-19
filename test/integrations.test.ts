@@ -1890,3 +1890,47 @@ describe("youtube data api integration (key rides in the query string)", () => {
     expect(ctx.path).toBe("/youtube/v3/videos?id=1");
   });
 });
+
+import { deepseek } from "../src/integrations/deepseek.js";
+
+describe("deepseek integration", () => {
+  const store = new Store(":memory:");
+
+  it("declares llm metadata, needsBody and a single apiKey field", () => {
+    expect(deepseek.llm?.vendor).toBe("deepseek");
+    expect(deepseek.needsBody).toBe(true);
+    expect(deepseek.hosts).toEqual(["api.deepseek.com"]);
+    expect(deepseek.credentialFields!.map((f) => f.key)).toEqual(["apiKey"]);
+  });
+
+  it("injects a Bearer apiKey (app and llm paths) and leaves x-api-key absent", () => {
+    for (const inject of [deepseek.inject, deepseek.llm!.inject]) {
+      const ctx = ctxFor("api.deepseek.com", cred({ apiKey: "sk-ds-conn" }), store);
+      inject(ctx);
+      expect(ctx.headers.authorization).toBe("Bearer sk-ds-conn");
+      expect("x-api-key" in ctx.headers).toBe(false);
+    }
+  });
+
+  it("rewrites a client-sent x-api-key to the stored key", () => {
+    for (const inject of [deepseek.inject, deepseek.llm!.inject]) {
+      const ctx = ctxFor("api.deepseek.com", cred({ apiKey: "sk-ds-conn" }), store);
+      ctx.headers["x-api-key"] = "placeholder";
+      inject(ctx);
+      expect(ctx.headers["x-api-key"]).toBe("sk-ds-conn");
+      expect(ctx.headers.authorization).toBe("Bearer sk-ds-conn");
+    }
+  });
+
+  it("throws when no apiKey is stored", () => {
+    expect(() => deepseek.inject(ctxFor("h", cred({}), store))).toThrow(/apiKey/);
+    expect(() => deepseek.llm!.inject(ctxFor("h", cred({}), store))).toThrow(/apiKey/);
+  });
+
+  it("resolves api.deepseek.com in the registry and has a crafted help prompt", async () => {
+    const registry = await buildRegistry();
+    expect(registry.resolveHost("api.deepseek.com")?.id).toBe("deepseek");
+    expect(composeLlmHelpPrompt(deepseek)).toContain("https://platform.deepseek.com/api_keys");
+    expect(composeLlmHelpPrompt(deepseek)).toContain("Bearer");
+  });
+});
