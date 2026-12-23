@@ -896,3 +896,39 @@ describe("derived LLM mode on agents list and per-agent llm endpoint", () => {
     store.deleteAgent(passthrough.id);
   });
 });
+
+describe("deepseek LLM connections", () => {
+  it("lists deepseek as an LLM vendor in the integration catalog", async () => {
+    const r = await api("GET", "/api/integrations");
+    expect(r.status).toBe(200);
+    const ds = r.json.find((i: any) => i.id === "deepseek");
+    expect(ds.title).toBe("DeepSeek");
+    expect(ds.llm.vendor).toBe("deepseek");
+    expect(ds.credentialFields.map((f: any) => f.key)).toEqual(["apiKey"]);
+  });
+
+  it("creates a deepseek connection without echoing the secret, and requires apiKey", async () => {
+    const r = await api("POST", "/api/connections", {
+      kind: "llm",
+      vendor: "deepseek",
+      name: "DeepSeek - prod",
+      data: { apiKey: "sk-ds-live-secret-key-value" },
+    });
+    expect(r.status).toBe(201);
+    expect(r.json.vendor).toBe("deepseek");
+    expect(r.json.data).toBeUndefined();
+    expect(r.text).not.toContain("sk-ds-live-secret-key-value");
+    expect(r.json.secretPreview).toBe("sk-ds-live-s...alue");
+
+    // Only an apiKey authenticates: some other non-empty field is not enough.
+    const wrongField = await api("POST", "/api/connections", {
+      kind: "llm",
+      vendor: "deepseek",
+      name: "DeepSeek - bad",
+      data: { token: "sk-elsewhere" },
+    });
+    expect(wrongField.status).toBe(400);
+    expect(wrongField.json.error).toBe("invalid_data");
+    expect(wrongField.json.message ?? wrongField.text).toContain("apiKey");
+  });
+});

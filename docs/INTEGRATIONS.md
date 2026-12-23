@@ -362,6 +362,14 @@ Every built-in integration, what it stores, which hosts it owns, and a least-pri
 - **Suggested policy:** `/v1/text-to-speech/**`, `/v1/speech-to-text/**`, `/v1/voices/**` (narrow to the products the agent uses).
 - **Limitations:** none notable. ElevenLabs keys can be scoped per workspace permission at the vendor side, so grant only the permissions the agent needs.
 
+### deepseek
+
+- **Credential:** API key (starts with `sk-`), injected as `Bearer`.
+- **Hosts:** `api.deepseek.com`.
+- **Suggested policy:** `/chat/completions`, `/v1/chat/completions`, `/models` (add `/anthropic/v1/messages` for clients that speak the Anthropic wire format).
+- **LLM vendor:** routable like anthropic, openai and gemini. DeepSeek is OpenAI-compatible at `https://api.deepseek.com` (or `/v1`), so point the client's OpenAI base URL there and use DeepSeek model ids (e.g. `deepseek-chat`, `deepseek-reasoner`). Create the key at https://platform.deepseek.com/api_keys.
+- **Limitations:** keys are account-wide and billed against a prepaid balance, there is no per-key scope or spend cap at the vendor. On the Anthropic-compatible endpoint a client-sent `x-api-key` header is rewritten to the stored key.
+
 ### openrouter
 
 - **Credential:** API key (starts with `sk-or-`), injected as `Bearer`.

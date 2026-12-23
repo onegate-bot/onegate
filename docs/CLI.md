@@ -31,7 +31,7 @@ The client uses Node's `http`/`https` with a dedicated agent and ignores any pro
 
 ## LLM connections and per-agent routing
 
-A connection holds one vendor credential. Each vendor (anthropic, openai, gemini, openrouter, typesafe) can have several connections and exactly one default. A per-agent route picks which connections an agent uses and in what order.
+A connection holds one vendor credential. Each vendor (anthropic, openai, gemini, openrouter, deepseek, typesafe) can have several connections and exactly one default. A per-agent route picks which connections an agent uses and in what order.
 
 ```bash
 # Add an Anthropic API-key connection and make it the default.
