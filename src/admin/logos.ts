@@ -70,4 +70,5 @@ export const INTEGRATION_LOGOS: Record<string, BrandLogo> = {
   "microsoft": { title: "Microsoft 365", hex: "0078D4" },
   "attio": { title: "Attio", hex: "1F2328" },
   "typesafe": { title: "TypeSafe", hex: "334155" },
+  "deepseek": { title: "DeepSeek", hex: "4D6BFE" },
 };

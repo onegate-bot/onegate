@@ -15,6 +15,7 @@ import { gemini } from "./gemini.js";
 import { gcp } from "./gcp.js";
 import { aws } from "./aws.js";
 import { slack } from "./slack.js";
+import { deepseek } from "./deepseek.js";
 import { openai } from "./openai.js";
 import { openrouter } from "./openrouter.js";
 import { typesafe } from "./typesafe.js";
@@ -86,6 +87,7 @@ const BUILTINS: Integration[] = [
   slack,
   openai,
   openrouter,
+  deepseek,
   typesafe,
   anthropic,
   jira,
