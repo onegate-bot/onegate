@@ -3047,12 +3047,12 @@ async function renderRules(root) {
             ).join("")}
           </div>
         </div>
-        <wa-input class="field" name="pathGlob" label="Path glob (* = one segment, ** = anything)"
+        <wa-input class="field mono" name="pathGlob" label="Path glob (* = one segment, ** = anything)"
                   hint="A path like /v1/** or a host-qualified glob like api.example.com/** or *.example.com. A host-qualified deny also blocks opaque passthrough to that host."
-                  class="mono" spellcheck="false" value="/**"></wa-input>
-        <wa-input class="field" name="models" label="Models (optional, LLM integrations only)"
+                  spellcheck="false" value="/**"></wa-input>
+        <wa-input class="field mono" name="models" label="Models (optional, LLM integrations only)" disabled
                   hint="Comma-separated model globs, * = any characters, e.g. gemini-*-flash* or claude-fable-*. Empty = any model. If a request's model cannot be read, an allow with models does not match and a deny with models does. Prefer allow-lists: a deny glob misses aliases and new model names."
-                  class="mono" spellcheck="false" value=""></wa-input>
+                  spellcheck="false" value=""></wa-input>
         <div class="field">
           <wa-radio-group name="effect" label="Effect" value="allow" orientation="horizontal">
             <wa-radio value="allow">allow</wa-radio>
@@ -3085,6 +3085,18 @@ async function renderRules(root) {
       });
     });
 
+    // Model globs only mean something on an LLM integration (the API rejects
+    // them anywhere else), so the field is enabled only when one is selected.
+    const integrationSel = $("wa-select[name=integrationId]", form);
+    const modelsInput = $("wa-input[name=models]", form);
+    const isLlmIntegration = (id) => integrations.some((i) => i.id === id && i.llm);
+    const syncModelsField = () => {
+      modelsInput.disabled = !isLlmIntegration(integrationSel.value);
+      if (modelsInput.disabled) modelsInput.value = "";
+    };
+    integrationSel.addEventListener("change", syncModelsField);
+    syncModelsField();
+
     form.addEventListener("submit", async (e) => {
       e.preventDefault();
       if (!subjectSel.value) {
@@ -3101,7 +3113,11 @@ async function renderRules(root) {
         toast('Path glob must start with "/" (e.g. /v1/**) or be host-qualified (e.g. api.example.com/**, *.example.com).');
         return;
       }
-      const models = parseModelGlobs($("wa-input[name=models]", form).value ?? "");
+      const models = parseModelGlobs(modelsInput.value ?? "");
+      if (models && !isLlmIntegration(integrationSel.value)) {
+        toast("Models can only be set on a rule for an LLM integration (e.g. Anthropic, OpenAI, Gemini). Pick one under Integration.");
+        return;
+      }
       if (models === false) {
         toast("Models must be comma-separated globs made of letters, digits and . _ - : / @ +, with * as the wildcard (at most 32).");
         return;
@@ -3112,7 +3128,7 @@ async function renderRules(root) {
           body: JSON.stringify({
             scope: scopeSel.value,
             subjectId: subjectSel.value,
-            integrationId: $("wa-select[name=integrationId]", form).value,
+            integrationId: integrationSel.value,
             methods,
             pathGlob,
             effect: new FormData(form).get("effect"),

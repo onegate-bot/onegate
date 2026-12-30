@@ -123,7 +123,7 @@ The model condition is one more thing a rule has to match, after integration, me
 - from the top-level `model` string of the JSON request body, for Anthropic, OpenAI, OpenRouter, DeepSeek, TypeSafe and Gemini's OpenAI-compatible endpoint (a leading `models/` is dropped);
 - when both name a model they must agree.
 
-There is no alias resolution: the rule sees the string the client sent. It is stricter than the best-effort `extractRequestModel` that labels usage rows: the whole buffered body is parsed (not only its first 256 KiB), the query string and a second percent-decode are never consulted, and a body that spells the top-level `model` key more than once (a duplicate, or `Model` next to `model`, which JSON parsers resolve differently) is unknown.
+There is no alias resolution: the rule sees the string the client sent. It is stricter than the best-effort `extractRequestModel` that labels usage rows: the whole buffered body is parsed (not only its first 256 KiB), the query string and a second percent-decode are never consulted, and the model is unknown when the body repeats the top-level `model` key, spells it in another letter case (`Model`, even alone), carries a top-level `models` key in any letter case, or uses a repeated `models/models/` prefix. `/models/` in the path is matched case-insensitively. `check_access` resolves its `model` argument through the same function, so it agrees with the proxy.
 
 **When it is read.** Policy is evaluated before the request body is read. `rulesConsultModel` first asks whether any rule with a model condition applies to this request apart from that condition (same integration, method, path, host and connection scope). Only then, and only for an LLM integration, the proxy buffers the body before the policy check, bounded by the same `ONEGATE_MAX_BUFFERED_BODY` cap as the buffering every LLM integration already does after it (they all declare `needsBody`), and hands that buffer on to whichever path forwards the request, so the body is read exactly once. A request no model-conditioned rule applies to takes the old code path untouched: nothing is buffered earlier, and its verdict, audit row and response are what they were.
 
@@ -131,6 +131,8 @@ There is no alias resolution: the rule sees the string the client sent. It is st
 
 - a model-limited **allow** does not match, so it never grants;
 - a model-limited **deny**, and a model-limited **`require_approval`** gate (which is stored as a deny), does match, so neither can be dodged by making the model unreadable.
+
+The same asymmetry applies when the rule's own stored globs cannot be read back (the empty list, which is never stored on purpose): the allow matches nothing, the deny or gate matches every model.
 
 The same holds for every caller that has no model to offer: the MCP gateway's tool calls, the opaque passthrough check (a host-qualified deny with `models` blocks the host) and the agent-facing access check when it is not told one. Because of this the admin API only accepts `models` on a specific LLM integration (not `*`, not an app integration), where the rule would otherwise fail closed on every request.
 

@@ -119,6 +119,34 @@ describe("rules.models on a fresh database", () => {
     expect(evaluate(agent, [read], request).effect).toBe("deny");
     reopened.close();
   });
+
+  it("keeps a deny and an approval gate in force when their stored models are corrupt", () => {
+    const dir = mkdtempSync(join(tmpdir(), "onegate-models-corrupt-"));
+    dirs.push(dir);
+    const file = join(dir, "onegate.db");
+    const store = new Store(file);
+    const { agent } = store.createAgent("corrupt-deny", { defaultPolicy: "deny-unmatched" });
+    const common = { scope: "agent" as const, subjectId: agent.id, integrationId: "anthropic", methods: ["*"], pathGlob: "/**" };
+    const allow = store.createRule({ ...common, effect: "allow" });
+    const deny = store.createRule({ ...common, effect: "deny", models: ["claude-fable-*"] });
+    const gate = store.createRule({ ...common, effect: "deny", action: "require_approval", models: ["claude-opus-*"] });
+    store.close();
+    const db = new DatabaseSync(file);
+    db.prepare("UPDATE rules SET models = ? WHERE id IN (?, ?)").run('{"v":2,"globs":["x"]}', deny.id, gate.id);
+    db.close();
+
+    const reopened = new Store(file);
+    const request = { integrationId: "anthropic", method: "POST", path: "/v1/messages", model: "claude-haiku-5-5" };
+    const readAllow = reopened.getRule(allow.id)!;
+    const readDeny = reopened.getRule(deny.id)!;
+    const readGate = reopened.getRule(gate.id)!;
+    expect(readDeny.models).toEqual([]);
+    expect(readGate.models).toEqual([]);
+    // A model neither rule named is still blocked / held: unreadable globs cover every model.
+    expect(evaluate(agent, [readAllow, readDeny], request)).toMatchObject({ effect: "deny", ruleId: deny.id });
+    expect(evaluate(agent, [readAllow, readGate], request)).toMatchObject({ effect: "deny", ruleId: gate.id });
+    reopened.close();
+  });
 });
 
 describe("upgrading a database created before rules.models", () => {

@@ -265,6 +265,9 @@ describe("Anthropic (model in the JSON body): an agent denied the fable models",
       JSON.stringify([{ model: "claude-haiku-5-5" }]),
       '{"model":"claude-haiku-5-5","model":"claude-fable-5","messages":[]}', // duplicate key
       '{"model":"claude-haiku-5-5","Model":"claude-fable-5","messages":[]}', // case variant
+      '{"Model":"claude-haiku-5-5","messages":[]}', // only a case variant: a case-sensitive vendor ignores it
+      '{"model":"claude-haiku-5-5","models":["claude-fable-5"],"messages":[]}', // fallback list
+      '{"model":"models/models/claude-haiku-5-5","messages":[]}', // repeated prefix
     ];
     for (const body of unreadable) {
       const res = await callAnthropic(a.token, body);

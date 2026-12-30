@@ -256,9 +256,12 @@ export function checkAccess(
   // must agree. Null = not known (always, for a non-LLM integration).
   let model: string | null = null;
   if (integration.llm) {
-    const fromPath = resolvePolicyModel(path, undefined);
-    const given = input.model ?? null;
-    model = given !== null && fromPath !== null && given.toLowerCase() !== fromPath.toLowerCase() ? null : (fromPath ?? given);
+    // The given model goes through the same resolver as a request body, so
+    // `models/<name>` and the path/body agreement check behave as in the proxy.
+    model = resolvePolicyModel(
+      path,
+      input.model != null ? Buffer.from(JSON.stringify({ model: input.model })) : undefined,
+    );
   }
   // A path outside the MCP endpoint on an MCP-only host (e.g.
   // api.githubcopilot.com /tools/<name>) is answered as the MCP gateway's

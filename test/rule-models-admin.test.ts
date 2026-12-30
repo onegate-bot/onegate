@@ -341,6 +341,23 @@ describe("check_access with model-conditioned rules", () => {
     });
   });
 
+  it("resolves the given model like the proxy resolves a body (models/ prefix, ambiguity)", async () => {
+    await withRules([base({ models: ["gemini-*-flash*"] })], ([id]) => {
+      // Same answer as the proxy gives a body of {"model":"models/gemini-2.5-flash"}.
+      expect(check({ model: "models/gemini-2.5-flash" })).toMatchObject({ decision: "allowed", ruleId: id, model: "gemini-2.5-flash" });
+      expect(check({ path: "/v1beta/cachedContents", model: "models/gemini-2.5-flash" })).toMatchObject({
+        decision: "allowed",
+        ruleId: id,
+        model: "gemini-2.5-flash",
+      });
+      expect(check({ path: "/v1beta/cachedContents", model: "models/models/gemini-2.5-flash" })).toMatchObject({
+        decision: "denied",
+        model: null,
+      });
+      expect(check({ path: "/v1beta/cachedContents", model: "has space" })).toMatchObject({ decision: "denied", model: null });
+    });
+  });
+
   it("treats a model that contradicts the path as unknown", async () => {
     await withRules([base({ models: ["gemini-*-flash*"] })], () => {
       const r = check({ path: "/v1beta/models/gemini-2.5-pro:generateContent", model: "gemini-2.5-flash" });

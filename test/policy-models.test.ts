@@ -83,6 +83,22 @@ describe("ruleModelMatch", () => {
     expect(ruleModelMatch({ effect: "allow", models: [] }, undefined)).toBe(false);
     expect(ruleModelMatch({ effect: "deny", models: [] }, undefined)).toBe(true);
   });
+
+  it("fails closed for a restricting rule whose stored globs are unreadable, even with a known model", () => {
+    // [] only ever means "could not be read back": a deny or approval gate must
+    // then cover every model instead of matching none.
+    expect(ruleModelMatch({ effect: "deny", models: [] }, "claude-fable-5")).toBe(true);
+    const req = { integrationId: "anthropic", method: "POST", path: "/v1/messages", model: "claude-fable-5" };
+    const allowAll = rule({ integrationId: "anthropic" });
+    const brokenDeny = rule({ integrationId: "anthropic", effect: "deny", models: [] });
+    expect(evaluate(agent(), [allowAll, brokenDeny], req)).toMatchObject({ effect: "deny", ruleId: brokenDeny.id });
+    const brokenGate = rule({ integrationId: "anthropic", effect: "deny", action: "require_approval", models: [] });
+    const held = evaluate(agent(), [allowAll, brokenGate], req);
+    expect(held.effect).toBe("deny");
+    expect(held.ruleId).toBe(brokenGate.id);
+    // And an unreadable allow still grants nothing.
+    expect(evaluate(agent(), [rule({ integrationId: "anthropic", models: [] })], req).effect).toBe("deny");
+  });
 });
 
 describe("ruleMatches with a model condition", () => {
@@ -433,8 +449,37 @@ describe("resolvePolicyModel", () => {
     for (const raw of dupes) expect(resolvePolicyModel("/v1/messages", body(raw))).toBeNull();
   });
 
-  it("reads a single differently-cased key (a lenient vendor parser would)", () => {
-    expect(resolvePolicyModel("/v1/messages", body('{"Model":"claude-fable-5"}'))).toBe("claude-fable-5");
+  it("is null for a model key in any other letter case, even alone (a case-sensitive vendor ignores it)", () => {
+    const spoofs = [
+      '{"Model":"claude-fable-5"}',
+      '{"MODEL":"gpt-5-mini","prompt":{"id":"pmpt_1"}}',
+      '{"\\u004dodel":"gpt-5-mini"}',
+    ];
+    for (const raw of spoofs) expect(resolvePolicyModel("/v1/messages", body(raw))).toBeNull();
+  });
+
+  it("is null when a top-level models key is present, in any letter case", () => {
+    const withFallbacks = [
+      { model: "google/gemini-2.5-flash", models: ["anthropic/claude-fable-5"], provider: { only: ["Anthropic"] } },
+      { model: "google/gemini-2.5-flash", Models: ["anthropic/claude-fable-5"] },
+      { model: "google/gemini-2.5-flash", MODELS: [] },
+      { models: ["anthropic/claude-fable-5"] },
+    ];
+    for (const b of withFallbacks) expect(resolvePolicyModel("/api/v1/chat/completions", body(b))).toBeNull();
+    // A nested `models` is not a top-level selector.
+    expect(resolvePolicyModel("/api/v1/chat/completions", body({ model: "a/b", extra: { models: ["x"] } }))).toBe("a/b");
+  });
+
+  it("is null for a repeated models/ prefix, and reads a single one", () => {
+    expect(resolvePolicyModel("/v1/chat/completions", body({ model: "models/gemini-2.5-flash" }))).toBe("gemini-2.5-flash");
+    expect(resolvePolicyModel("/v1/chat/completions", body({ model: "models/models/gemini-2.5-flash" }))).toBeNull();
+    expect(resolvePolicyModel("/v1/chat/completions", body({ model: "Models/MODELS/gemini-2.5-flash" }))).toBeNull();
+  });
+
+  it("reads the path model whatever the letter case of /models/", () => {
+    expect(resolvePolicyModel("/v1beta/Models/gemini-2.5-pro:generateContent", body({ contents: [] }))).toBe("gemini-2.5-pro");
+    // So a body cannot name a different model on a case-variant path.
+    expect(resolvePolicyModel("/v1beta/MODELS/gemini-2.5-pro:generateContent", body({ model: "gemini-2.5-flash" }))).toBeNull();
   });
 
   it("is not fooled by model-looking text inside strings, nested values or escapes", () => {

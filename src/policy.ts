@@ -518,7 +518,8 @@ export function ruleHasModelCondition(rule: Pick<Rule, "models">): boolean {
  * globs (case-insensitive, whatever the effect: this only ever compares the
  * model name the vendor is asked for, there is no alias resolution).
  *
- * When the model is NOT known the outcome is asymmetric by what the rule does,
+ * When the model is NOT known, or the rule's own stored globs could not be read
+ * back (the empty list), the outcome is asymmetric by what the rule does,
  * so that it always fails CLOSED:
  *   - a rule that GRANTS (a plain allow) does not match: an allow limited to
  *     `gemini-*-flash*` must not cover a request whose model nobody could read;
@@ -528,7 +529,12 @@ export function ruleHasModelCondition(rule: Pick<Rule, "models">): boolean {
  */
 export function ruleModelMatch(rule: Pick<Rule, "models" | "effect">, model: string | null | undefined): boolean {
   if (!Array.isArray(rule.models)) return true;
-  if (model == null || model === "") return rule.effect === "deny";
+  // An empty list is never stored on purpose (normalizeModelGlobs rejects it):
+  // it only means a stored condition that could not be read back (corrupt, or
+  // written by a newer build). That is treated exactly like an unknown model,
+  // so a deny or approval gate whose globs are unreadable still applies to
+  // every model instead of silently matching none.
+  if (rule.models.length === 0 || model == null || model === "") return rule.effect === "deny";
   return modelMatchesAny(rule.models, model);
 }
 
