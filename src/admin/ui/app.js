@@ -1386,7 +1386,7 @@ async function renderDashboard(root) {
     <header class="view-header">
       <h1>Dashboard</h1>
       <wa-badge variant="${health.ok ? "success" : "danger"}" appearance="filled-outlined" class="health">
-        ${health.ok ? "healthy" : "unhealthy"} · v${esc(health.version)}
+        ${health.ok ? "healthy" : "unhealthy"} · v${esc(health.version)}${health.commit ? ` · ${esc(health.commit)}` : ""}
       </wa-badge>
     </header>
 
