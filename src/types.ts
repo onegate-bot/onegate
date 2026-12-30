@@ -130,6 +130,18 @@ export interface Rule {
    * came from and delete or narrow it deliberately.
    */
   createdBy?: RuleOrigin | null;
+  /**
+   * Model condition (optional). A non-empty list of globs over the LLM model
+   * name the request asks for (`*` = any run of characters, case-insensitive,
+   * see src/util/model-globs.ts). Null/absent = no model condition: the rule
+   * behaves exactly as it did before this field existed.
+   *
+   * When set, the rule only participates for a request whose model matches one
+   * of the globs. When the model cannot be determined the rule FAILS CLOSED:
+   * an allow does not match, a deny (and a require_approval gate) does. See
+   * ruleModelMatch in policy.ts.
+   */
+  models?: string[] | null;
 }
 
 /** Provenance of a rule. See Rule.createdBy. */
@@ -380,6 +392,12 @@ export interface AuditEntry {
   llmFailover: boolean | null;
   /** The approval that let a require_approval hold through, null otherwise. */
   approvalId: string | null;
+  /**
+   * Set only on a deny that a model-conditioned rule took part in: the model
+   * the request asked for, or "" when it could not be determined. Null on every
+   * other row.
+   */
+  policyModel: string | null;
 }
 
 /** Status values for an owner_notifications row. */

@@ -10,6 +10,7 @@ import { dirname } from "node:path";
 import { SecretBox, loadSecretKey } from "./secret-box.js";
 import { CLUSTER_SCHEMA, CLUSTER_SETTING_PREFIX, installCapture, removeCapture } from "./cluster-schema.js";
 import { normalizeMethods } from "../util/methods.js";
+import { normalizeModelGlobs, parseStoredModelGlobs } from "../util/model-globs.js";
 import type {
   Agent,
   AgentAppConfig,
@@ -88,7 +89,10 @@ CREATE TABLE IF NOT EXISTS rules (
   action TEXT CHECK (action IN ('require_approval')),
   -- 1 = enforce connection_id/connection_scope even with the
   -- ONEGATE_CONNECTION_SCOPED_RULES flag off. Set only on connect-wizard rules.
-  connection_scope_enforced INTEGER NOT NULL DEFAULT 0
+  connection_scope_enforced INTEGER NOT NULL DEFAULT 0,
+  -- Optional model condition: a JSON array of model globs, NULL = none (the
+  -- rule applies whatever model is requested, as every legacy row does).
+  models TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_rules_subject ON rules(scope, subject_id);
 -- Time-boxed integrations: presence of a row marks the integration as
@@ -115,7 +119,10 @@ CREATE TABLE IF NOT EXISTS audit (
   llm_vendor TEXT,
   llm_strategy TEXT,
   llm_failover INTEGER,
-  approval_id TEXT
+  approval_id TEXT,
+  -- Set only on a deny that a model-conditioned rule took part in: the model
+  -- the request asked for, or '' when it could not be determined.
+  policy_model TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit(ts);
 CREATE TABLE IF NOT EXISTS settings (
@@ -421,6 +428,9 @@ function rowToRule(r: Row): Rule {
     // something it does not understand. The stored effect ('deny') still stands.
     action: r.action === "require_approval" ? "require_approval" : null,
     connectionScopeEnforced: Number(r.connection_scope_enforced ?? 0) === 1,
+    // NULL = no model condition. An unreadable value becomes the empty list (a
+    // condition nothing satisfies), never null: see parseStoredModelGlobs.
+    models: parseStoredModelGlobs(r.models),
   };
 }
 
@@ -735,6 +745,8 @@ export class Store {
       ["llm_failover", "INTEGER"],
       // The approval a held request was let through on (require_approval).
       ["approval_id", "TEXT"],
+      // The requested model on a deny decided by a model-conditioned rule.
+      ["policy_model", "TEXT"],
     ];
     for (const [name, type] of wanted) {
       if (!have.has(name)) this.db.exec(`ALTER TABLE audit ADD COLUMN ${name} ${type}`);
@@ -798,6 +810,9 @@ export class Store {
       this.db.exec(
         "ALTER TABLE rules ADD COLUMN connection_scope_enforced INTEGER NOT NULL DEFAULT 0",
       );
+    // Model condition. NULL on every pre-existing row = no condition, so
+    // existing rules keep matching whatever model a request asks for.
+    if (!ruleCols.has("models")) this.db.exec("ALTER TABLE rules ADD COLUMN models TEXT");
     if (!connCols.has("lease_ttl_seconds"))
       this.db.exec("ALTER TABLE connections ADD COLUMN lease_ttl_seconds INTEGER");
     // Inactive-connection columns. NULL inactive_at = active, so every existing
@@ -2316,6 +2331,11 @@ export class Store {
     action?: RuleAction | null;
     /** Enforce the connection scope even with the feature flag off. See Rule. */
     connectionScopeEnforced?: boolean;
+    /**
+     * Model condition: globs over the requested LLM model. Null/absent = none.
+     * Validated and canonicalized here (throws InvalidModelGlobError).
+     */
+    models?: string[] | null;
   }): Rule {
     const action = input.action ?? null;
     const r: Rule = {
@@ -2343,10 +2363,13 @@ export class Store {
       connectionScopeEnforced: Boolean(
         input.connectionScopeEnforced && input.connectionId && input.connectionScope,
       ),
+      // Validated at the last write boundary, like the methods above: a list
+      // that cannot be matched must never be stored.
+      models: normalizeModelGlobs(input.models),
     };
     this.db
       .prepare(
-        "INSERT INTO rules (id, scope, subject_id, integration_id, methods, path_glob, effect, created_at, expires_at, lease_ttl_seconds, connection_id, connection_scope, created_by, action, connection_scope_enforced) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO rules (id, scope, subject_id, integration_id, methods, path_glob, effect, created_at, expires_at, lease_ttl_seconds, connection_id, connection_scope, created_by, action, connection_scope_enforced, models) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       )
       .run(
         r.id,
@@ -2364,6 +2387,7 @@ export class Store {
         r.createdBy ?? null,
         r.action ?? null,
         r.connectionScopeEnforced ? 1 : 0,
+        r.models ? JSON.stringify(r.models) : null,
       );
     return r;
   }
@@ -3086,10 +3110,15 @@ export class Store {
     llmFailover?: boolean;
     /** Set when a require_approval hold was let through by this approval. */
     approvalId?: string | null;
+    /**
+     * Set on a deny that a model-conditioned rule took part in: the requested
+     * model, or "" when it could not be determined. Omitted everywhere else.
+     */
+    policyModel?: string | null;
   }): void {
     this.db
       .prepare(
-        "INSERT INTO audit (ts, agent_id, agent_name, integration_id, host, method, path, decision, rule_id, status, connection_id, connection_name, llm_vendor, llm_strategy, llm_failover, approval_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO audit (ts, agent_id, agent_name, integration_id, host, method, path, decision, rule_id, status, connection_id, connection_name, llm_vendor, llm_strategy, llm_failover, approval_id, policy_model) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       )
       .run(
         now(),
@@ -3108,6 +3137,7 @@ export class Store {
         entry.llmStrategy ?? null,
         entry.llmFailover === undefined ? null : entry.llmFailover ? 1 : 0,
         entry.approvalId ?? null,
+        entry.policyModel ?? null,
       );
   }
 
@@ -3123,6 +3153,7 @@ export class Store {
       const ruleId = r.rule_id ?? null;
       const status = r.status === null || r.status === undefined ? null : Number(r.status);
       const approvalId = r.approval_id ?? null;
+      const policyModel = r.policy_model ?? null;
       return {
         id: Number(r.id),
         ts: r.ts,
@@ -3136,13 +3167,14 @@ export class Store {
         ruleId,
         status,
         source: auditSource(decision),
-        reason: auditReason({ decision, ruleId, status, approvalId }),
+        reason: auditReason({ decision, ruleId, status, approvalId, policyModel }),
         connectionId: r.connection_id ?? null,
         connectionName: r.connection_name ?? null,
         llmVendor: r.llm_vendor ?? null,
         llmStrategy: (r.llm_strategy as LlmStrategy | null) ?? null,
         llmFailover: r.llm_failover === null || r.llm_failover === undefined ? null : r.llm_failover === 1,
         approvalId,
+        policyModel,
       };
     });
   }

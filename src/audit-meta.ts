@@ -49,11 +49,24 @@ export function auditSource(decision: Decision): AuditSource {
  * null when no explanation adds value (a clean allow/passthrough success).
  */
 export function auditReason(
-  entry: Pick<AuditEntry, "decision" | "ruleId" | "status"> & { approvalId?: string | null },
+  entry: Pick<AuditEntry, "decision" | "ruleId" | "status"> & {
+    approvalId?: string | null;
+    policyModel?: string | null;
+  },
 ): string | null {
-  const { decision, ruleId, status, approvalId } = entry;
+  const { decision, ruleId, status, approvalId, policyModel } = entry;
   switch (decision) {
     case "deny":
+      // A rule with a model condition took part: say which model was asked
+      // for, since the same path is allowed or refused depending on it.
+      if (policyModel != null) {
+        const asked = policyModel
+          ? `the requested model "${policyModel}"`
+          : "a request whose model could not be determined (model-restricted rules fail closed)";
+        return ruleId
+          ? `Blocked by OneGate: rule ${ruleId} refuses ${asked}.`
+          : `Blocked by OneGate: no allow rule covers ${asked}. This agent's allow rules for the integration are limited to specific models.`;
+      }
       return ruleId
         ? `Blocked by OneGate: an explicit deny rule matched (rule ${ruleId}).`
         : "Blocked by OneGate: no allow rule matches this agent and integration. Add an allow rule to permit it.";

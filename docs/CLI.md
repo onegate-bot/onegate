@@ -160,12 +160,27 @@ onegate rules rm <ruleId>
 onegate rules add --scope agent --subject <agentId> --integration '*' --effect deny --path 'http-intake.logs.us5.datadoghq.com/**'
 ```
 
+`--models` limits a rule on an LLM integration to requests for matching models. It takes a comma list of globs where `*` matches any run of characters, case-insensitively, against the model name the client sends (no alias resolution):
+
+```bash
+# One agent may only use the Gemini flash models:
+onegate rules add --scope agent --subject <agentId> --integration gemini --effect allow --models 'gemini-*-flash*'
+
+# One agent may use Anthropic except the fable models, while another agent
+# with a plain allow keeps using the same connection freely:
+onegate rules add --scope agent --subject <agentId> --integration anthropic --effect allow
+onegate rules add --scope agent --subject <agentId> --integration anthropic --effect deny --models 'claude-fable-*'
+```
+
+When the model of a request cannot be determined (no body, not JSON, no `model` field, a body over the buffering cap) the rule fails closed: an allow with `--models` does not match, a deny or `--action require_approval` with `--models` does. So a model-limited allow also refuses calls that name no model, such as listing models; add a separate rule for those paths if the agent needs them (`--methods GET --path /v1/models`). Prefer an allow-list to a deny-list: a deny glob only covers the names it spells out, so an alias or a newly released model name gets past it, while an allow-list keeps refusing everything it does not name. `rules list` shows the globs in the `MODELS` column (`-` = any model). See [ARCHITECTURE.md](ARCHITECTURE.md#model-conditions) and [SECURITY.md](SECURITY.md#model-restrictions).
+
 See [ARCHITECTURE.md](ARCHITECTURE.md#policy-engine) for the full matching rules.
 
 The admin API validates every field before storing a rule, so a typo fails with a 400 instead of saving a rule that never matches:
 
 - `scope` must be `agent` or `project` (`invalid_scope`), and `effect` must be `allow` or `deny` (`invalid_effect`).
 - `pathGlob` must be a string that starts with `/` or `*` (`invalid_path_glob`).
+- `models` (`--models`) must be a non-empty array of at most 32 model globs, each at most 128 characters of letters, digits, `. _ - : / @ +` and `*`, and the rule's integration must be a specific LLM integration, not `*` and not an app integration (`invalid_models`). Omit it or send `null` for a rule with no model condition.
 - `ttlSeconds` (`--ttl`) must be a number from 0 to 315360000, which is 10 years (`invalid_ttl_seconds`). 0 means no lease.
 
 Related limits on other admin routes:

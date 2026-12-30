@@ -20,6 +20,8 @@ export type LlmMode = "managed" | "passthrough" | "blocked";
 export interface ModeRule {
   integrationId: string;
   effect: "allow" | "deny";
+  /** The rule's model condition, if any (see Rule.models). */
+  models?: string[] | null;
 }
 
 export interface DeriveLlmModeInput {
@@ -36,9 +38,13 @@ export interface DeriveLlmModeInput {
 /**
  * Whether the given vendor is permitted by the agent's rules and default
  * policy. A deny rule wins, then an allow rule, else the default policy.
+ *
+ * A deny limited to some models (a model condition) does not block the vendor
+ * as a whole, so it is not counted here; an allow limited to some models still
+ * makes the vendor usable. This is a coarse badge, not a policy decision.
  */
 export function vendorAllowed(vendor: string, rules: ModeRule[], defaultAllow: boolean): boolean {
-  if (rules.some((r) => r.integrationId === vendor && r.effect === "deny")) return false;
+  if (rules.some((r) => r.integrationId === vendor && r.effect === "deny" && !Array.isArray(r.models))) return false;
   if (rules.some((r) => r.integrationId === vendor && r.effect === "allow")) return true;
   return defaultAllow;
 }

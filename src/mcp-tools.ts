@@ -23,6 +23,7 @@ import type { Integration, Registry } from "./integrations/types.js";
 import type { Agent, Connection } from "./types.js";
 import { canonicalizeRequestTarget, evaluate, passthroughDenyRule, type PolicyResult } from "./policy.js";
 import { evaluateMcpVirtual } from "./mcp-gateway.js";
+import { resolvePolicyModel } from "./llm/usage.js";
 import { mcpEndpointFor } from "./proxy/mcp-gateway.js";
 import { DISCOVERY_HOST, approvalStatusFor, buildDiscovery, pickIntegrationCandidate } from "./discovery.js";
 
@@ -162,14 +163,40 @@ function deniedFromVerdict(verdict: PolicyResult): { decision: AccessDecision; r
 }
 
 /**
+ * What a verdict that a model-conditioned rule took part in adds to the
+ * answer: the model it was decided for (null = not known) and, when the agent
+ * named none, how to get a model-specific answer. Empty for every other
+ * verdict.
+ */
+function modelFields(verdict: PolicyResult, model: string | null): Record<string, unknown> {
+  if (!verdict.modelConditioned) return {};
+  return {
+    modelConditioned: true,
+    model,
+    ...(model === null
+      ? {
+          modelHint:
+            'Access to this integration depends on the requested model, and none was given (or it conflicts with the path), so this is the answer for a request whose model cannot be determined: model-limited allow rules do not apply and model-limited deny rules do. Pass "model" to check a specific model.',
+        }
+      : {}),
+  };
+}
+
+/**
  * Read-only access check for one prospective request. Mirrors the proxy's
  * decision sequence (onConnect + onInnerRequest) without its side effects.
+ *
+ * `model` is the LLM model the request would ask for. It is only consulted by
+ * rules that carry a model condition, and only for an LLM integration (the
+ * proxy never knows a model anywhere else). Without it such rules are
+ * evaluated as the proxy evaluates a request whose model it cannot read: an
+ * allow limited to some models is NOT reported as access.
  */
 export function checkAccess(
   store: Store,
   registry: Registry,
   agent: Agent,
-  input: { host: string; port: number; method: string; path: string; connection?: string },
+  input: { host: string; port: number; method: string; path: string; connection?: string; model?: string },
 ): Record<string, unknown> {
   const { host, port, method, connection } = input;
   const base = { host, method };
@@ -224,11 +251,23 @@ export function checkAccess(
   }
 
   const withIntegration = { ...base, path, interception: "terminated", integrationId: integration.id };
+  // The model policy would match on, resolved the way the proxy does: from the
+  // path (Gemini) and from what the caller says the body will carry, which
+  // must agree. Null = not known (always, for a non-LLM integration).
+  let model: string | null = null;
+  if (integration.llm) {
+    // The given model goes through the same resolver as a request body, so
+    // `models/<name>` and the path/body agreement check behave as in the proxy.
+    model = resolvePolicyModel(
+      path,
+      input.model != null ? Buffer.from(JSON.stringify({ model: input.model })) : undefined,
+    );
+  }
   // A path outside the MCP endpoint on an MCP-only host (e.g.
   // api.githubcopilot.com /tools/<name>) is answered as the MCP gateway's
   // virtual path: opt-in, explicit rules only (see evaluateMcpVirtual).
   const evaluator = integration.mcp && mcpEndpointFor(integration, host, path)?.kind === "outside" ? evaluateMcpVirtual : evaluate;
-  let verdict = evaluator(agent, rules, { integrationId: integration.id, method, path, host });
+  let verdict = evaluator(agent, rules, { integrationId: integration.id, method, path, host, model });
   let resolved: { connection: Connection | null } | null = null;
   const refusal = (r: { error: string; message: string }): Record<string, unknown> => ({
     ...withIntegration,
@@ -249,11 +288,12 @@ export function checkAccess(
       path,
       host,
       connectionId: r.connection?.id ?? null,
+      model,
     });
   }
 
   if (verdict.effect === "deny") {
-    return { ...withIntegration, ruleId: verdict.ruleId, ...deniedFromVerdict(verdict) };
+    return { ...withIntegration, ruleId: verdict.ruleId, ...deniedFromVerdict(verdict), ...modelFields(verdict, model) };
   }
 
   // LLM vendors route through the agent's LLM config or the stored credential;
@@ -270,9 +310,10 @@ export function checkAccess(
           path,
           host,
           connectionId: r.connection?.id ?? null,
+          model,
         });
         if (final.effect === "deny") {
-          return { ...withIntegration, ruleId: final.ruleId, ...deniedFromVerdict(final) };
+          return { ...withIntegration, ruleId: final.ruleId, ...deniedFromVerdict(final), ...modelFields(final, model) };
         }
       }
     }
@@ -304,6 +345,7 @@ export function checkAccess(
     reason: verdict.ruleId ? "rule_allow" : "default_allow",
     ruleId: verdict.ruleId,
     message: "OneGate would forward this call.",
+    ...modelFields(verdict, model),
   };
 }
 
@@ -325,7 +367,7 @@ export const TOOLS: ToolDefinition[] = [
     name: "check_access",
     title: "Check access",
     description:
-      'Ask whether OneGate would allow a request before making it. Returns decision "allowed", "denied" or "needs_approval" with a reason code. Read-only: nothing is sent, audited as a request, or held.',
+      'Ask whether OneGate would allow a request before making it. Returns decision "allowed", "denied" or "needs_approval" with a reason code. For an LLM call, pass the model you intend to use: rules can be limited to specific models. Read-only: nothing is sent, audited as a request, or held.',
     inputSchema: {
       type: "object",
       properties: {
@@ -335,6 +377,11 @@ export const TOOLS: ToolDefinition[] = [
         connection: {
           type: "string",
           description: "Optional account id or name, as you would send in x-onegate-connection.",
+        },
+        model: {
+          type: "string",
+          description:
+            'Optional LLM model the request would ask for, e.g. "gemini-2.5-flash". Only matters when this agent has model-limited rules; without it such rules are answered as for an unknown model.',
         },
       },
       required: ["host"],
@@ -358,12 +405,17 @@ export const TOOLS: ToolDefinition[] = [
         return toolError("invalid_arguments", '"path" must start with "/".');
       }
       if (connection === null) return toolError("invalid_arguments", '"connection" must be a string.');
+      const model = stringArg(args, "model", 256);
+      if (model === null || (model !== undefined && !/^[\x21-\x7e]+$/.test(model))) {
+        return toolError("invalid_arguments", '"model" must be a model name without spaces.');
+      }
       return ok(
         checkAccess(ctx.store, ctx.registry, ctx.agent, {
           ...target,
           method,
           path,
           connection: connection || undefined,
+          model,
         }),
       );
     },

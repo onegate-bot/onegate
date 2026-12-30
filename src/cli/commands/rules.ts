@@ -4,7 +4,13 @@
  *   onegate rules list
  *   onegate rules add --scope agent|project --subject <id> --integration <id>
  *                     --effect allow|deny [--methods GET,POST] [--path /**]
- *                     [--action require_approval]
+ *                     [--action require_approval] [--models <glob,glob>]
+ *
+ *   --models limits the rule to requests for matching LLM models, e.g.
+ *   "gemini-*-flash*" or "claude-fable-*" (`*` = any run of characters,
+ *   case-insensitive). It needs an LLM integration. When the model of a
+ *   request cannot be determined, an allow with --models does not match and a
+ *   deny (or require_approval) with --models does. See docs/SECURITY.md.
  *
  *   --path is a path glob starting with "/" (`*` = one segment, `**` = any),
  *   or a host-qualified glob "<host>[/<path>]" such as "api.example.com/**",
@@ -16,6 +22,7 @@ import { parseArgs } from "node:util";
 import { emit, table } from "../output.js";
 import { normalizeMethods } from "../../util/methods.js";
 import { validatePathGlob } from "../../policy.js";
+import { normalizeModelGlobs } from "../../util/model-globs.js";
 import type { CliContext } from "../context.js";
 
 interface Rule {
@@ -32,6 +39,12 @@ interface Rule {
   connectionId?: string | null;
   connectionScope?: "only" | "except";
   createdBy?: "operator" | "grant" | null;
+  models?: string[] | null;
+}
+
+/** The MODELS cell / suffix: the rule's model globs, or "-" when it has none. */
+function modelsCell(r: Rule): string {
+  return Array.isArray(r.models) ? r.models.join(",") || "(none match)" : "-";
 }
 
 /** Human summary of a rule's access lease for the LEASE column. */
@@ -60,6 +73,8 @@ async function list(ctx: CliContext): Promise<void> {
       // "grant" marks a rule auto-created alongside a connection grant, so an
       // operator can tell it apart from one they wrote by hand.
       origin: r.createdBy === "grant" ? "grant" : "operator",
+      // The model condition. "-" = none: the rule applies to every model.
+      models: modelsCell(r),
     }));
     console.log(
       table(withLease as unknown as Array<Record<string, unknown>>, [
@@ -73,6 +88,9 @@ async function list(ctx: CliContext): Promise<void> {
         ["ACTION", "action"],
         ["CONNECTION", "connection"],
         ["ORIGIN", "origin"],
+        // Placed before LEASE: every column to its left keeps its position, and
+        // LEASE (whose value contains spaces) stays the trailing column.
+        ["MODELS", "models"],
         ["LEASE", "lease"],
       ]),
     );
@@ -93,11 +111,12 @@ async function add(ctx: CliContext, args: string[]): Promise<void> {
       connection: { type: "string" },
       "connection-scope": { type: "string" },
       action: { type: "string" },
+      models: { type: "string" },
     },
   });
   if (!values.scope || !values.subject || !values.integration || !values.effect) {
     throw new Error(
-      "usage: onegate rules add --scope agent|project --subject <id> --integration <id> --effect allow|deny [--methods GET,POST] [--path /**|<host>[/<path>]] [--ttl <seconds|Nh>] [--connection <conn-id> --connection-scope only|except] [--action require_approval]",
+      "usage: onegate rules add --scope agent|project --subject <id> --integration <id> --effect allow|deny [--methods GET,POST] [--path /**|<host>[/<path>]] [--ttl <seconds|Nh>] [--connection <conn-id> --connection-scope only|except] [--action require_approval] [--models <glob,glob>]",
     );
   }
   // Rejected here as well as server-side: a typo must never fall through and
@@ -134,6 +153,17 @@ async function add(ctx: CliContext, args: string[]): Promise<void> {
   } catch (err) {
     throw new Error(`invalid --path: ${(err as Error).message}`);
   }
+  // Checked locally too (the server does the same, and also requires an LLM
+  // integration): a malformed list must fail here, not become a rule that
+  // silently has no model condition.
+  let models: string[] | null = null;
+  if (values.models != null) {
+    try {
+      models = normalizeModelGlobs((values.models as string).split(","));
+    } catch (err) {
+      throw new Error(`invalid --models "${values.models as string}": ${(err as Error).message}`);
+    }
+  }
   const ttlSeconds = values.ttl != null ? parseTtl(values.ttl as string) : undefined;
   const rule = (await ctx.client().post("/api/rules", {
     scope: values.scope,
@@ -145,10 +175,11 @@ async function add(ctx: CliContext, args: string[]): Promise<void> {
     ...(ttlSeconds != null ? { ttlSeconds } : {}),
     ...(values.connection ? { connectionId: values.connection, connectionScope } : {}),
     ...(action ? { action } : {}),
+    ...(models ? { models } : {}),
   })) as Rule;
   emit(rule, () =>
     console.log(
-      `Rule ${rule.id}: ${rule.action ?? rule.effect} ${rule.scope}:${rule.subjectId} -> ${rule.integrationId} ${rule.methods.join(",")} ${rule.pathGlob}${rule.connectionScope ? ` [connection ${rule.connectionScope} ${rule.connectionId}]` : ""}${rule.leaseTtlSeconds ? ` [lease ${leaseCell(rule)}]` : ""}`,
+      `Rule ${rule.id}: ${rule.action ?? rule.effect} ${rule.scope}:${rule.subjectId} -> ${rule.integrationId} ${rule.methods.join(",")} ${rule.pathGlob}${rule.connectionScope ? ` [connection ${rule.connectionScope} ${rule.connectionId}]` : ""}${rule.leaseTtlSeconds ? ` [lease ${leaseCell(rule)}]` : ""}${Array.isArray(rule.models) ? ` [models ${modelsCell(rule)}]` : ""}`,
     ),
   );
 }

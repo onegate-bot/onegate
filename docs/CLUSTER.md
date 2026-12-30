@@ -252,6 +252,12 @@ forward. Mixed versions in one cluster are tolerated for added columns (a column
 a peer does not know is ignored, one it lacks keeps its local default), but
 upgrade all nodes promptly.
 
+One added column changes what a rule means: `rules.models` (a rule limited to
+specific LLM models). A node that does not know it yet drops the condition and
+enforces the rule for every model, so a model-limited allow becomes a plain
+allow there. Upgrade every node before creating model-limited rules, and delete
+them before rolling a node back. See [SECURITY.md](SECURITY.md#model-restrictions).
+
 ## Compaction
 
 A changelog entry is deleted once every current peer has pulled past it AND it

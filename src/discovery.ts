@@ -46,6 +46,14 @@ export interface DiscoveryIntegration {
    * a quick "can I use this at all" signal for the agent.
    */
   access: "allowed" | "denied";
+  /**
+   * Present (true) only when a rule limited to specific LLM models applies to
+   * this integration, so `access` is the answer for a request whose model is
+   * not known (model-limited allows do not count, model-limited denies do) and
+   * a specific model may be treated differently. check_access with a `model`
+   * gives the exact answer.
+   */
+  modelRestricted?: boolean;
   accounts: DiscoveryAccount[];
   /** id of the auto-selected account, or null when the agent has none. */
   defaultAccountId: string | null;
@@ -181,6 +189,7 @@ export function buildDiscovery(
       title: integration.title,
       hosts: integration.hosts.map(renderHostClaim),
       access: verdict.effect === "deny" ? "denied" : "allowed",
+      ...(verdict.modelConditioned ? { modelRestricted: true } : {}),
       accounts,
       defaultAccountId: defaultId,
     });
