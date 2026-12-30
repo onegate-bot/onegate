@@ -13,7 +13,11 @@ COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 RUN pnpm install --frozen-lockfile
 COPY tsconfig.json ./
 COPY src ./src
-RUN pnpm build && pnpm prune --prod
+COPY scripts/write-build-info.mjs ./scripts/
+# The build context has no .git: pass the commit so the UI can show it.
+#   docker build --build-arg ONEGATE_COMMIT=$(git rev-parse HEAD) -t onegate .
+ARG ONEGATE_COMMIT=""
+RUN ONEGATE_COMMIT="$ONEGATE_COMMIT" pnpm build && pnpm prune --prod
 
 FROM node:22-alpine
 ENV NODE_ENV=production \

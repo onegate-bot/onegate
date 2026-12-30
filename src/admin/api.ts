@@ -149,6 +149,8 @@ export interface AdminApiOptions {
   registry: Registry;
   ca: Ca;
   version: string;
+  /** Short commit this build was made from (see build-info.ts). Omitted from /api/health when unknown. */
+  commit?: string | null;
   /** Overridable in tests (kept for back compat; generic overrides exist via
    *  ONEGATE_OAUTH_{AUTH,TOKEN}_URL_<ID> env vars). */
   googleAuthUrl?: string;
@@ -506,7 +508,7 @@ export function createAdminApp(opts: AdminApiOptions): express.Express {
   // ---- public routes ----
 
   app.get("/api/health", (_req, res) => {
-    res.json({ ok: true, version: opts.version });
+    res.json({ ok: true, version: opts.version, ...(opts.commit ? { commit: opts.commit } : {}) });
   });
 
   /** Root CA download so operators can distribute trust easily. */

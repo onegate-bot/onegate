@@ -1,6 +1,6 @@
 {
   "name": "onegate",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Open-source credential gateway for AI agents: a TLS-terminating proxy that injects vendor credentials, with per-agent permissions, projects, audit log and a web UI.",
   "license": "Apache-2.0",
   "type": "module",
@@ -11,7 +11,7 @@
   "main": "dist/index.js",
   "scripts": {
     "dev": "tsx src/cli.ts",
-    "build": "tsc -p tsconfig.json && mkdir -p dist/admin && cp -r src/admin/ui dist/admin/",
+    "build": "tsc -p tsconfig.json && mkdir -p dist/admin && cp -r src/admin/ui dist/admin/ && node scripts/write-build-info.mjs",
     "start": "node dist/cli.js start",
     "test": "vitest run",
     "test:coverage": "vitest run --coverage",

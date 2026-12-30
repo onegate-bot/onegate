@@ -189,7 +189,7 @@ The admin UI surfaces `source` as a Source column with the `reason` shown as a s
 
 ## Admin API
 
-All `/api` routes require `Authorization: Bearer <admin token>`. Public exceptions: `/api/health`, `/ca.pem` and the OAuth callback. The long-standing route families are agents (`/api/agents` CRUD plus `rotate-token`), projects (`/api/projects`), integrations and their single app credential (`/api/integrations`, `PUT/DELETE /api/credentials/:integrationId`), the OAuth connect flow (`POST /api/integrations/:id/oauth/start`, `GET /oauth/:id/callback`), rules (`/api/rules`) and the audit log (`GET /api/audit`).
+All `/api` routes require `Authorization: Bearer <admin token>`. Public exceptions: `/api/health` (returns `{ ok, version }` plus `commit`, the short commit the build was made from, when known), `/ca.pem` and the OAuth callback. The long-standing route families are agents (`/api/agents` CRUD plus `rotate-token`), projects (`/api/projects`), integrations and their single app credential (`/api/integrations`, `PUT/DELETE /api/credentials/:integrationId`), the OAuth connect flow (`POST /api/integrations/:id/oauth/start`, `GET /oauth/:id/callback`), rules (`/api/rules`) and the audit log (`GET /api/audit`).
 
 The LLM routing feature adds:
 

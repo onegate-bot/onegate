@@ -16,6 +16,7 @@
  * Owner link base: $ONEGATE_PUBLIC_URL (default http://<bind or localhost>:<admin port>)
  */
 
+import { buildCommit } from "./build-info.js";
 import { parseArgs } from "node:util";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -135,11 +136,12 @@ async function cmdStart(): Promise<void> {
   if (clusterListen) await cluster.listen(clusterListen.port, clusterListen.host);
   cluster.refresh();
 
-  const app = createAdminApp({ store, registry, ca, version: version(), publicBaseUrl: publicBase.url, cluster });
+  const commit = buildCommit();
+  const app = createAdminApp({ store, registry, ca, version: version(), commit, publicBaseUrl: publicBase.url, cluster });
   const adminServer = http.createServer(app);
   await new Promise<void>((resolve) => adminServer.listen(adminPort, bindHost, resolve));
 
-  console.log(`OneGate ${version()}`);
+  console.log(`OneGate ${version()}${commit ? ` (${commit})` : ""}`);
   console.log(`  proxy:  http://${bindHost}:${proxyPort}  (agents: HTTPS_PROXY=http://agent:<token>@host:${proxyPort})`);
   console.log(`  admin:  http://${bindHost}:${adminPort}  (UI + API; root CA at /ca.pem)`);
   console.log(`  links:  ${publicBase.url}  (approve/connect/renew links sent to owners)`);
