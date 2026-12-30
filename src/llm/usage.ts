@@ -75,6 +75,133 @@ export function extractRequestModel(path: string, body: Buffer | undefined): str
   return null;
 }
 
+/** Longest model name policy will match on. Anything longer reads as unknown. */
+export const POLICY_MODEL_MAX_LENGTH = 256;
+
+/**
+ * The model a request asks for, as POLICY sees it (rules with a model
+ * condition, see ruleModelMatch in policy.ts). Returns the bare model name, or
+ * null when it cannot be determined with certainty. Never throws.
+ *
+ * extractRequestModel above is best effort and feeds analytics, where a wrong
+ * guess costs a mislabelled usage row. A policy decision needs more than that,
+ * so this is stricter everywhere the two could differ, and every doubt
+ * resolves to null (which model-conditioned rules treat as fail-closed):
+ *
+ *   - Path form (Gemini): every `/models/<name>` segment of the canonical
+ *     path, with the query string excluded (a `?x=/models/...` must not name a
+ *     model) and no second percent-decode (the path is matched exactly as it
+ *     is forwarded). Two segments naming different models is ambiguous.
+ *   - Body form (Anthropic, OpenAI, OpenRouter, DeepSeek, TypeSafe, Gemini's
+ *     OpenAI-compatible endpoint): the top-level `model` string of a JSON
+ *     object body. The whole buffered body is parsed, not just its first
+ *     256 KiB, so a long prompt does not make the model unknown. A leading
+ *     `models/` (Gemini's resource form) is dropped so the bare name matches.
+ *   - A non-empty body that is not a JSON object, a `model` that is not a
+ *     non-empty printable string, or MORE THAN ONE top-level key spelling
+ *     `model` in any letter case (a duplicate key, or `Model` next to
+ *     `model`: JSON parsers disagree on which one wins) is unreadable.
+ *   - A model named in both the path and the body must agree.
+ */
+export function resolvePolicyModel(path: string, body: Buffer | undefined): string | null {
+  const fromPath = pathModel(path);
+  if (fromPath === AMBIGUOUS) return null;
+  const fromBody = bodyModel(body);
+  if (fromBody === AMBIGUOUS) return null;
+  if (fromPath !== null && fromBody !== null && fromPath.toLowerCase() !== fromBody.toLowerCase()) return null;
+  return fromPath ?? fromBody;
+}
+
+/** Marks a request that names a model in a way policy must not trust. */
+const AMBIGUOUS = Symbol("ambiguous-model");
+
+/** A usable model name: printable ASCII without spaces, bounded. */
+function usableModelName(name: string): boolean {
+  return name.length > 0 && name.length <= POLICY_MODEL_MAX_LENGTH && /^[\x21-\x7e]+$/.test(name);
+}
+
+function pathModel(path: string): string | null | typeof AMBIGUOUS {
+  const q = path.indexOf("?");
+  const pathOnly = q === -1 ? path : path.slice(0, q);
+  let found: string | null = null;
+  for (const m of pathOnly.matchAll(/\/models\/([^/:]*)/g)) {
+    const name = m[1];
+    if (!usableModelName(name)) return AMBIGUOUS;
+    if (found !== null && found.toLowerCase() !== name.toLowerCase()) return AMBIGUOUS;
+    found = name;
+  }
+  return found;
+}
+
+function bodyModel(body: Buffer | undefined): string | null | typeof AMBIGUOUS {
+  if (!body || body.length === 0) return null;
+  let text: string;
+  let parsed: unknown;
+  try {
+    text = body.toString("utf8");
+    parsed = JSON.parse(text);
+  } catch {
+    return AMBIGUOUS;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return AMBIGUOUS;
+  const spellings = countTopLevelModelKeys(text);
+  if (spellings === 0) return null;
+  if (spellings > 1) return AMBIGUOUS;
+  const key = Object.keys(parsed).find((k) => k.toLowerCase() === "model");
+  const value = key === undefined ? undefined : (parsed as Record<string, unknown>)[key];
+  if (typeof value !== "string") return AMBIGUOUS;
+  const name = value.trim().replace(/^models\//i, "");
+  return usableModelName(name) ? name : AMBIGUOUS;
+}
+
+/**
+ * Counts the keys of the top-level object of `text` that spell `model` in any
+ * letter case, WITHOUT collapsing duplicates the way JSON.parse does. `text`
+ * must already be known to be valid JSON whose top level is an object, which
+ * is what keeps this scan simple: it only has to track nesting depth and skip
+ * string contents (jumping from quote to quote, so a body that is mostly one
+ * long string is cheap to walk).
+ */
+function countTopLevelModelKeys(text: string): number {
+  let depth = 0;
+  let count = 0;
+  let i = 0;
+  const n = text.length;
+  while (i < n) {
+    const ch = text.charCodeAt(i);
+    if (ch === 0x22 /* " */) {
+      // Find the closing quote: the next quote preceded by an even number of
+      // backslashes.
+      let end = i;
+      for (;;) {
+        end = text.indexOf('"', end + 1);
+        let slashes = 0;
+        for (let k = end - 1; text.charCodeAt(k) === 0x5c; k--) slashes++;
+        if (slashes % 2 === 0) break;
+      }
+      // Only short strings can decode to "model" (5 characters, each at most a
+      // 6-character \uXXXX escape).
+      if (depth === 1 && end - i - 1 <= 30) {
+        let j = end + 1;
+        while (j < n && isJsonWhitespace(text.charCodeAt(j))) j++;
+        if (text.charCodeAt(j) === 0x3a /* : */ && (JSON.parse(text.slice(i, end + 1)) as string).toLowerCase() === "model") {
+          count++;
+        }
+      }
+      i = end + 1;
+      continue;
+    }
+    if (ch === 0x7b /* { */ || ch === 0x5b /* [ */) depth++;
+    else if (ch === 0x7d /* } */ || ch === 0x5d /* ] */) depth--;
+    i++;
+  }
+  return count;
+}
+
+function isJsonWhitespace(c: number): boolean {
+  return c === 0x20 || c === 0x0a || c === 0x0d || c === 0x09;
+}
+
 /** Hard cap on the DECOMPRESSED bytes any inner scanner sees. Past it, scanning bails silently. */
 export const USAGE_SCAN_CAP = 256 * 1024;
 

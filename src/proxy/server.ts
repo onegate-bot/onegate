@@ -22,11 +22,17 @@ import tls from "node:tls";
 import type { Duplex } from "node:stream";
 import type { Ca, LeafCert } from "../ca.js";
 import { MAX_ONBOARDING_LINK_TTL_DAYS, parseOnboardingTtlDays, type Store } from "../store/db.js";
-import { canonicalizeRequestTarget, evaluate, passthroughDenyRule } from "../policy.js";
+import {
+  canonicalizeRequestTarget,
+  evaluate,
+  passthroughDenyRule,
+  rulesConsultModel,
+  type PolicyResult,
+} from "../policy.js";
 import type { Agent, Approval, Connection, LlmStrategy, OwnerNotification, Rule } from "../types.js";
 import { connectFlowKind, type Integration, type Registry } from "../integrations/types.js";
 import { onSelectionError, selectConnection } from "../llm/strategy.js";
-import { createUsageScanner, extractRequestModel, type TokenUsage } from "../llm/usage.js";
+import { createUsageScanner, extractRequestModel, resolvePolicyModel, type TokenUsage } from "../llm/usage.js";
 import { DISCOVERY_HOST, approvalStatusFor, buildDiscovery, pickIntegrationCandidate } from "../discovery.js";
 import { MCP_PATH, serveMcp, unauthorizedResponse, writeMcpResponse, type McpDeps } from "../mcp.js";
 import type { SelfMintOutcome } from "../mcp-tools.js";
@@ -77,6 +83,23 @@ interface LlmRoute {
 interface UpstreamAttempt {
   upRes: http.IncomingMessage;
   upstream: http.ClientRequest;
+}
+
+/**
+ * The audit field recording the model a model-conditioned deny was decided on
+ * ("" when it could not be determined). Empty for every other verdict, so the
+ * audit row of a request no model-conditioned rule applied to is unchanged.
+ */
+function policyModelAudit(verdict: PolicyResult, model: string | null | undefined): { policyModel?: string } {
+  return verdict.modelConditioned ? { policyModel: model ?? "" } : {};
+}
+
+/** Suffix for a policy-denied message when the verdict depended on the model. */
+function modelDenyNote(verdict: PolicyResult, model: string | null | undefined): string {
+  if (!verdict.modelConditioned) return "";
+  return model
+    ? `: model "${model}" is not permitted by this agent's model-restricted rules`
+    : ": the requested model could not be determined, and model-restricted rules fail closed";
 }
 
 /** Statuses that trigger strategy error handling and the failover retry. */
@@ -1474,7 +1497,38 @@ export class GatewayProxy {
     }
 
     const rules = this.opts.store.rulesForAgent(agent);
-    const verdict = evaluate(agent, rules, { integrationId: integration.id, method, path, host });
+
+    // Model-conditioned rules (Rule.models). Policy is evaluated BEFORE the
+    // body is read, but most LLM vendors name the model in the JSON body. So
+    // when, and only when, a rule with a model condition applies to this
+    // request apart from that condition, the model is resolved first:
+    //   - an LLM integration: the body is buffered here (bounded by the same
+    //     cap as the buffering every LLM integration already does after the
+    //     policy check, since they all declare needsBody) and handed on to
+    //     whichever path forwards it, so it is read exactly once;
+    //   - any other integration: the model is not determinable, full stop.
+    // A body over the cap also leaves the model unknown. Unknown fails closed
+    // inside the engine (see ruleModelMatch): model-conditioned allows do not
+    // match, model-conditioned denies do.
+    //
+    // `policyModel === undefined` means no rule consulted the model. That is
+    // every request no model-conditioned rule applies to: nothing is buffered
+    // early and the code below runs exactly as it did before.
+    let policyModel: string | null | undefined;
+    let preBody: Buffer | undefined;
+    let preBodyError: Error | null = null;
+    if (rulesConsultModel(rules, { integrationId: integration.id, method, path, host })) {
+      policyModel = null;
+      if (integration.llm) {
+        try {
+          preBody = await readBody(req, maxBufferedBody());
+          policyModel = resolvePolicyModel(path, preBody);
+        } catch (err) {
+          preBodyError = err as Error;
+        }
+      }
+    }
+    const verdict = evaluate(agent, rules, { integrationId: integration.id, method, path, host, model: policyModel });
 
     // When phase-1 evaluated to DENY but a connection-scoped rule was held
     // pending (verdict.needsConnection), the deny is not final: a
@@ -1499,6 +1553,7 @@ export class GatewayProxy {
         path,
         host,
         connectionId: r.connection?.id ?? null,
+        model: policyModel,
       });
     }
 
@@ -1514,7 +1569,9 @@ export class GatewayProxy {
     if (effectiveVerdict.effect === "deny" && effectiveVerdict.requiresApproval && effectiveVerdict.ruleId) {
       let heldBody: Buffer;
       try {
-        heldBody = await readBody(req, maxBufferedBody());
+        // Already read for a model-conditioned rule: reuse it (or its failure).
+        if (preBodyError) throw preBodyError;
+        heldBody = preBody ?? (await readBody(req, maxBufferedBody()));
       } catch (err) {
         this.respondBodyTooLarge(res, agent, integration, host, method, path, err as Error);
         return;
@@ -1553,6 +1610,7 @@ export class GatewayProxy {
         decision: "deny",
         ruleId: verdict.ruleId,
         status: 403,
+        ...policyModelAudit(verdict, policyModel),
       });
       // A lapsed access lease is a special default-deny: the integration IS
       // connected, but its time-boxed allow rule expired. Offer a RENEWAL link
@@ -1632,11 +1690,17 @@ export class GatewayProxy {
       // null) for an OAuth integration: that is the "not wired for this agent
       // yet" state the connect flow resolves. An explicit deny rule is a real
       // policy decision, never bypassable via a connect link.
-      const connect =
-        verdict.ruleId === null ? this.connectUrlFor(agent, integration) : null;
+      //
+      // A default-deny that a model-conditioned rule took part in is not that
+      // state either: the integration IS wired for this agent, just not for
+      // this model. A connect link would not help (and redeeming one adds a
+      // rule with no model condition), so neither it nor the "not connected"
+      // owner notification is produced.
+      const unwired = verdict.ruleId === null && !verdict.modelConditioned;
+      const connect = unwired ? this.connectUrlFor(agent, integration) : null;
       // Notify the agent owner only on default-deny (ruleId null). An explicit
       // deny rule is a deliberate policy decision — never notify for those.
-      if (verdict.ruleId === null) {
+      if (unwired) {
         this.maybeNotifyOwner(agent, integration, "policy_default_deny");
       }
       res.writeHead(403, { "content-type": "application/json" });
@@ -1645,7 +1709,8 @@ export class GatewayProxy {
           error: "onegate_policy_denied",
           message: connect
             ? `Integration "${integration.id}" is not connected for agent "${agent.name}". Open the connect_url to connect it, then retry.`
-            : `Policy denies ${method} ${host}${path} for agent "${agent.name}"`,
+            : `Policy denies ${method} ${host}${path} for agent "${agent.name}"${modelDenyNote(verdict, policyModel)}`,
+          ...(verdict.modelConditioned ? { model: policyModel ?? null } : {}),
           ...(connect
             ? {
                 connect_url: connect.url,
@@ -1655,6 +1720,15 @@ export class GatewayProxy {
             : {}),
         }),
       );
+      return;
+    }
+
+    // The body was read early for a model-conditioned rule but exceeded the
+    // buffering cap (or the read failed). Policy still allows the request (on
+    // a rule that does not depend on the model), but there is no body left to
+    // forward: answer exactly as the buffering below would have.
+    if (preBodyError) {
+      this.respondBodyTooLarge(res, agent, integration, host, method, path, preBodyError);
       return;
     }
 
@@ -1686,6 +1760,8 @@ export class GatewayProxy {
         rules,
         verdict.needsConnection ?? false,
         approvedBy,
+        policyModel,
+        preBody,
       );
       return;
     }
@@ -1723,6 +1799,7 @@ export class GatewayProxy {
           path,
           host,
           connectionId: selectedConnection?.id ?? null,
+          model: policyModel,
         });
         if (finalVerdict.effect === "deny") {
           this.opts.store.audit({
@@ -1735,6 +1812,7 @@ export class GatewayProxy {
             decision: "deny",
             ruleId: finalVerdict.ruleId,
             status: 403,
+            ...policyModelAudit(finalVerdict, policyModel),
           });
           res.writeHead(403, { "content-type": "application/json" });
           res.end(
@@ -1789,6 +1867,9 @@ export class GatewayProxy {
         ruleId: effectiveVerdict.ruleId,
         selectedConnection,
         approvedBy,
+        // Read early for a model-conditioned rule: forwarded as-is instead of
+        // being read again. Undefined otherwise (stream or buffer as before).
+        ...(preBody !== undefined ? { body: preBody } : {}),
       },
     );
   }
@@ -1969,6 +2050,10 @@ export class GatewayProxy {
     needsConnection: boolean = false,
     /** A redeemed approval: its already-buffered body is replayed, never re-read. */
     approvedBy: { id: string; body: Buffer } | null = null,
+    /** The model phase-1 policy matched on (undefined: no rule consulted it). */
+    policyModel?: string | null,
+    /** The body, when it was already read to resolve `policyModel`. */
+    preBody?: Buffer,
   ): Promise<void> {
     const { agent, host, port, integration } = ctx;
     const method = (req.method ?? "GET").toUpperCase();
@@ -2000,6 +2085,7 @@ export class GatewayProxy {
         path,
         host,
         connectionId: conn.id,
+        model: policyModel,
       });
       if (finalVerdict.effect !== "deny") return false;
       // The approval redeemed for this request already settled its hold.
@@ -2014,6 +2100,7 @@ export class GatewayProxy {
         decision: "deny",
         ruleId: finalVerdict.ruleId,
         status: 403,
+        ...policyModelAudit(finalVerdict, policyModel),
       });
       res.writeHead(403, { "content-type": "application/json" });
       res.end(
@@ -2028,6 +2115,8 @@ export class GatewayProxy {
     let body: Buffer;
     if (approvedBy) {
       body = approvedBy.body;
+    } else if (preBody !== undefined) {
+      body = preBody;
     } else {
       try {
         body = await readBody(req, maxBufferedBody());

@@ -16,6 +16,7 @@
  */
 
 import type { Agent, Effect, Rule } from "./types.js";
+import { modelMatchesAny } from "./util/model-globs.js";
 
 export interface PolicyRequest {
   integrationId: string;
@@ -37,6 +38,15 @@ export interface PolicyRequest {
    * host-qualified rule never matches a request that carries no host.
    */
   host?: string;
+  /**
+   * The LLM model the request asks for, when the caller could determine it
+   * (see resolvePolicyModel in llm/usage.ts). `undefined` and `null` both mean
+   * "not known": the caller has no model (a non-LLM integration, an MCP call,
+   * a read-only access check without one) or could not read one from the
+   * request. Only rules that carry a model condition (`Rule.models`) consult
+   * it, and they fail closed when it is not known (see ruleModelMatch).
+   */
+  model?: string | null;
 }
 
 export interface PolicyResult {
@@ -73,6 +83,15 @@ export interface PolicyResult {
    * means the verdict is final regardless of connection.
    */
   needsConnection?: boolean;
+  /**
+   * True when at least one rule carrying a model condition (`Rule.models`) was
+   * in play for this request: it matched the integration, method, path and
+   * connection, so the verdict depended on the requested model (or on the
+   * model being unknown). Informational: callers use it to explain a deny and
+   * to tell an agent that the answer is model-specific. Absent when no such
+   * rule applied, i.e. for every request that behaved as before this field.
+   */
+  modelConditioned?: boolean;
 }
 
 /**
@@ -465,6 +484,10 @@ export function hostGlobMatches(hostGlob: string, host: string): boolean {
  * Connection-scoped rules never apply (a passthrough has no app connection),
  * lapsed rules are skipped, and ALLOW rules are not consulted: passthrough
  * stays default-open, exactly as before.
+ *
+ * A model condition on such a deny is ignored for the same reason as its
+ * method and path: nothing inside an opaque tunnel is visible, so the model
+ * can never be determined and the deny applies (fail-closed).
  */
 export function passthroughDenyRule(rules: Rule[], host: string, nowMs: number = Date.now()): Rule | null {
   for (const rule of rules) {
@@ -478,7 +501,68 @@ export function passthroughDenyRule(rules: Rule[], host: string, nowMs: number =
   return null;
 }
 
+/**
+ * True when the rule carries a model condition. A stored condition that could
+ * not be read back is the empty list (see parseStoredModelGlobs), which still
+ * counts: it is a condition no model satisfies, never "no condition".
+ */
+export function ruleHasModelCondition(rule: Pick<Rule, "models">): boolean {
+  return Array.isArray(rule.models);
+}
+
+/**
+ * The model condition of a rule against the request's model.
+ *
+ * A rule without a model condition always passes (unchanged behaviour). With
+ * one, and a known model, the rule passes when the model matches one of its
+ * globs (case-insensitive, whatever the effect: this only ever compares the
+ * model name the vendor is asked for, there is no alias resolution).
+ *
+ * When the model is NOT known the outcome is asymmetric by what the rule does,
+ * so that it always fails CLOSED:
+ *   - a rule that GRANTS (a plain allow) does not match: an allow limited to
+ *     `gemini-*-flash*` must not cover a request whose model nobody could read;
+ *   - a rule that RESTRICTS (a deny, or a require_approval gate, which is
+ *     stored as a deny) does match: a deny on `claude-fable-*` must not be
+ *     dodged by making the model unreadable.
+ */
+export function ruleModelMatch(rule: Pick<Rule, "models" | "effect">, model: string | null | undefined): boolean {
+  if (!Array.isArray(rule.models)) return true;
+  if (model == null || model === "") return rule.effect === "deny";
+  return modelMatchesAny(rule.models, model);
+}
+
+/**
+ * True when at least one of `rules` carries a model condition and applies to
+ * this request apart from that condition (integration, method, path, host and
+ * connection scope). The proxy uses it to decide whether it has to read the
+ * request's model BEFORE evaluating policy; false means no verdict can depend
+ * on the model, so nothing about the request needs to change.
+ */
+export function rulesConsultModel(
+  rules: Rule[],
+  req: PolicyRequest,
+  opts: { connectionScoping?: boolean } = {},
+): boolean {
+  const scoping = opts.connectionScoping ?? connectionScopingEnabled();
+  return rules.some(
+    (rule) =>
+      ruleHasModelCondition(rule) &&
+      ruleMatchesIgnoringModel(rule, req) &&
+      ruleConnectionMatch(rule, req, scoping) !== "excluded",
+  );
+}
+
+/**
+ * Whether a rule matches a request: integration, method, path (and host for a
+ * host-qualified glob), then the rule's model condition if it has one (see
+ * ruleModelMatch). Connection scope and leases are layered on by evaluate().
+ */
 export function ruleMatches(rule: Rule, req: PolicyRequest): boolean {
+  return ruleMatchesIgnoringModel(rule, req) && ruleModelMatch(rule, req.model);
+}
+
+function ruleMatchesIgnoringModel(rule: Rule, req: PolicyRequest): boolean {
   if (rule.integrationId !== "*" && rule.integrationId !== req.integrationId) return false;
   if (!rule.methods.includes("*") && !rule.methods.includes(req.method.toUpperCase())) return false;
   // `req.path` is REQUIRED to be already canonical: callers must pass the exact
@@ -621,9 +705,26 @@ export function evaluate(
   let approval: Rule | null = null;
   let lapsed: Rule | null = null;
   let needsConnection = false;
+  let modelConditioned = false;
+  // Flags shared by every verdict below. Both are only ever present when set,
+  // so a request no model-conditioned or connection-scoped rule applied to
+  // yields exactly the result object it always did.
+  const flags = (): Pick<PolicyResult, "needsConnection" | "modelConditioned"> => ({
+    ...(needsConnection ? { needsConnection: true } : {}),
+    ...(modelConditioned ? { modelConditioned: true } : {}),
+  });
   for (const rule of rules) {
-    if (!ruleMatches(rule, req)) continue;
+    if (!ruleMatchesIgnoringModel(rule, req)) continue;
     const cm = ruleConnectionMatch(rule, req, scoping);
+    if (cm === "excluded") continue;
+    if (ruleHasModelCondition(rule)) {
+      // The rule applies but for its model condition, so the verdict is
+      // model-specific from here on. A condition the request does not satisfy
+      // drops the rule exactly as a non-matching path would (it must not hold
+      // a connection pending either: it could never decide this request).
+      modelConditioned = true;
+      if (!ruleModelMatch(rule, req.model)) continue;
+    }
     if (cm === "pending") {
       // A connection-scoped rule matched the path but the connection is not yet
       // known. Flag it so the proxy re-evaluates after resolution, and skip it
@@ -631,7 +732,6 @@ export function evaluate(
       needsConnection = true;
       continue;
     }
-    if (cm === "excluded") continue;
     if (rule.action === "require_approval") {
       // Held for owner decision. Recorded and the scan CONTINUES, because a
       // later explicit deny must still short-circuit and win outright. Not
@@ -644,8 +744,7 @@ export function evaluate(
       if (!approval) approval = rule;
       continue;
     }
-    if (rule.effect === "deny")
-      return { effect: "deny", ruleId: rule.id, ...(needsConnection ? { needsConnection: true } : {}) };
+    if (rule.effect === "deny") return { effect: "deny", ruleId: rule.id, ...flags() };
     if (ruleLapsed(rule, nowMs)) {
       // Remember the most recently-expiring lapsed rule so the owner is asked
       // to renew, but keep scanning: a still-live allow rule wins over a lapse.
@@ -665,10 +764,9 @@ export function evaluate(
       effect: "deny",
       ruleId: approval.id,
       requiresApproval: true,
-      ...(needsConnection ? { needsConnection: true } : {}),
+      ...flags(),
     };
-  if (allowed)
-    return { effect: "allow", ruleId: allowed.id, ...(needsConnection ? { needsConnection: true } : {}) };
+  if (allowed) return { effect: "allow", ruleId: allowed.id, ...flags() };
   // A lapsed lease only bites when the default would deny anyway: an allow-all
   // agent still passes (its access never depended on the leased rule).
   if (lapsed && agent.defaultPolicy !== "allow-all") {
@@ -678,12 +776,12 @@ export function evaluate(
       lapsed: true,
       lapsedRuleId: lapsed.id,
       lapsedExpiresAt: lapsed.expiresAt ?? null,
-      ...(needsConnection ? { needsConnection: true } : {}),
+      ...flags(),
     };
   }
   return {
     effect: agent.defaultPolicy === "allow-all" ? "allow" : "deny",
     ruleId: null,
-    ...(needsConnection ? { needsConnection: true } : {}),
+    ...flags(),
   };
 }

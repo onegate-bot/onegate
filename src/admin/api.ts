@@ -25,6 +25,7 @@ import {
 import { anthropicSecretMismatch } from "../integrations/anthropic.js";
 import { previewPrimarySecret, llmPreferredSecretKeys } from "../util/mask.js";
 import { normalizeMethods, InvalidMethodError } from "../util/methods.js";
+import { InvalidModelGlobError, normalizeModelGlobs } from "../util/model-globs.js";
 import { validatePathGlob } from "../policy.js";
 import { publicBaseUrlFromEnv } from "../util/public-url.js";
 import {
@@ -1267,6 +1268,7 @@ export function createAdminApp(opts: AdminApiOptions): express.Express {
     const rules = store.rulesForAgent(agent).map((r) => ({
       integrationId: r.integrationId,
       effect: r.effect,
+      models: r.models ?? null,
     }));
     return deriveLlmMode({
       enabled,
@@ -2564,6 +2566,7 @@ export function createAdminApp(opts: AdminApiOptions): express.Express {
       connectionId,
       connectionScope,
       action,
+      models,
     } = req.body ?? {};
     if (!scope || !subjectId || !integrationId || !effect) {
       res.status(400).json({ error: "scope, subjectId, integrationId and effect are required" });
@@ -2667,6 +2670,32 @@ export function createAdminApp(opts: AdminApiOptions): express.Express {
       res.status(400).json({ error: "invalid_path_glob", message: (err as Error).message });
       return;
     }
+    // Optional model condition: globs over the requested LLM model. null (or
+    // absent) = none. A malformed list is rejected rather than dropped, so a
+    // typo can never silently turn a model-limited allow into a blanket one.
+    let normalizedModels: string[] | null;
+    try {
+      normalizedModels = normalizeModelGlobs(models);
+    } catch (err) {
+      // normalizeModelGlobs throws only InvalidModelGlobError.
+      res.status(400).json({ error: "invalid_models", message: (err as InvalidModelGlobError).message });
+      return;
+    }
+    // The model is only ever known for an LLM vendor's requests. Anywhere else
+    // a model-conditioned rule fails closed on EVERY request (an allow that
+    // never matches, a deny that always does), which on the "*" wildcard would
+    // quietly cut the agent off from every non-LLM integration. Refused here so
+    // that cannot be written by accident.
+    if (normalizedModels && !registry.get(String(integrationId))?.llm) {
+      res.status(400).json({
+        error: "invalid_models",
+        message:
+          String(integrationId) === "*"
+            ? 'models needs a specific LLM integration: with integrationId "*" the rule would also apply (fail-closed) to every non-LLM integration'
+            : `models only applies to LLM integrations, and "${integrationId}" is not one`,
+      });
+      return;
+    }
     res.status(201).json(
       store.createRule({
         scope,
@@ -2679,6 +2708,7 @@ export function createAdminApp(opts: AdminApiOptions): express.Express {
         leaseTtlSeconds: leaseTtl,
         ...(connectionId ? { connectionId, connectionScope } : {}),
         ...(action ? { action } : {}),
+        ...(normalizedModels ? { models: normalizedModels } : {}),
       }),
     );
   });

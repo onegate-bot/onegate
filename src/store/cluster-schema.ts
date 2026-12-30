@@ -88,6 +88,7 @@ export const SHARED_TABLES: readonly SharedTableSpec[] = [
       "created_by",
       "action",
       "connection_scope_enforced",
+      "models",
     ],
   },
   {
