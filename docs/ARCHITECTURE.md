@@ -111,6 +111,31 @@ Passthrough enforcement: a host no integration claims goes through an opaque tun
 
 Google's products share hosts (Calendar and Drive both live on `www.googleapis.com`), so per-product permission is expressed with path globs, e.g. allow `/calendar/**` but not `/drive/**`.
 
+### Model conditions
+
+A rule may carry `models`: a non-empty list of globs over the LLM model name a request asks for (`gemini-*-flash*`, `claude-fable-*`). `*` matches any run of characters (a model name is not a path, so there is no `**` and `/` is an ordinary character), everything else is literal, and matching is anchored and case-insensitive. A rule without `models` (every rule that existed before the field) is unaffected. Rule creation validates the list (at most 32 globs of at most 128 characters, letters, digits and `. _ - : / @ +` plus `*`; `400 invalid_models` otherwise) and stores it lowercased in the nullable `rules.models` column, which older databases gain in place through the same idempotent `ALTER` step as the other later-added rule columns.
+
+The model condition is one more thing a rule has to match, after integration, method, path and connection scope. Everything else is unchanged: deny still beats `require_approval` beats allow beats the default policy, leases lapse as before (a lapsed model-limited allow only offers a renewal for a model it covered), and several model-limited rules combine like any other rules.
+
+**Where the model is read.** `resolvePolicyModel` (`src/llm/usage.ts`) returns the bare model name or "unknown":
+
+- from the URL path, for the Gemini form `/v1beta/models/<name>:generateContent` (the `:method` suffix and the query string are not part of the name);
+- from the top-level `model` string of the JSON request body, for Anthropic, OpenAI, OpenRouter, DeepSeek, TypeSafe and Gemini's OpenAI-compatible endpoint (a leading `models/` is dropped);
+- when both name a model they must agree.
+
+There is no alias resolution: the rule sees the string the client sent. It is stricter than the best-effort `extractRequestModel` that labels usage rows: the whole buffered body is parsed (not only its first 256 KiB), the query string and a second percent-decode are never consulted, and a body that spells the top-level `model` key more than once (a duplicate, or `Model` next to `model`, which JSON parsers resolve differently) is unknown.
+
+**When it is read.** Policy is evaluated before the request body is read. `rulesConsultModel` first asks whether any rule with a model condition applies to this request apart from that condition (same integration, method, path, host and connection scope). Only then, and only for an LLM integration, the proxy buffers the body before the policy check, bounded by the same `ONEGATE_MAX_BUFFERED_BODY` cap as the buffering every LLM integration already does after it (they all declare `needsBody`), and hands that buffer on to whichever path forwards the request, so the body is read exactly once. A request no model-conditioned rule applies to takes the old code path untouched: nothing is buffered earlier, and its verdict, audit row and response are what they were.
+
+**Unknown model fails closed.** The model is unknown when there is no body, the body is not a JSON object, it has no usable `model` string, it is over the buffering cap, the path and body disagree, or the integration is not an LLM vendor. Then:
+
+- a model-limited **allow** does not match, so it never grants;
+- a model-limited **deny**, and a model-limited **`require_approval`** gate (which is stored as a deny), does match, so neither can be dodged by making the model unreadable.
+
+The same holds for every caller that has no model to offer: the MCP gateway's tool calls, the opaque passthrough check (a host-qualified deny with `models` blocks the host) and the agent-facing access check when it is not told one. Because of this the admin API only accepts `models` on a specific LLM integration (not `*`, not an app integration), where the rule would otherwise fail closed on every request.
+
+A verdict that a model-conditioned rule took part in carries `modelConditioned`. The proxy uses it to name the model in the `403 onegate_policy_denied` message (plus a `model` field, `null` when unknown), to skip the connect link and the "not connected" owner notification on such a default-deny (the integration is wired, just not for that model), and to record the model on the deny's audit row.
+
 ## Data model
 
 SQLite via the built-in `node:sqlite` (Node >= 22.13, zero native dependencies), WAL mode, foreign keys on.
@@ -155,6 +180,8 @@ Every audit row records a raw `decision` and upstream `status`, but those alone 
 - **`reason`** is a short plain-words explanation for any non-clean outcome (for example "Blocked by OneGate: no allow rule matches this agent and integration. Add an allow rule to permit it."), and `null` for a clean success.
 
 An `allow` row for a call that a `require_approval` rule held also carries the `approvalId` that let it through (stored, in a column added by the idempotent audit migration), and its `reason` reads "Allowed by OneGate after owner approval <id>". See [SECURITY.md](SECURITY.md) for how approvals are bound to the request (including its upstream host, stored in `approvals.host`) and redeemed once, and why the decision link is never returned to the agent unless `ONEGATE_AGENT_RELAYS_OWNER_LINKS` is set.
+
+A `deny` row that a model-conditioned rule took part in also stores the model it was decided on in `policy_model` (`policyModel` in the API; an empty string when the model could not be determined, `null` on every other row), and its `reason` names it: "rule <id> refuses the requested model ..." or "no allow rule covers the requested model ...". See [Model conditions](#model-conditions).
 
 The admin UI surfaces `source` as a Source column with the `reason` shown as a sub-row, so a denied call reads as "blocked by OneGate, here is why" versus "the vendor returned this status".
 
